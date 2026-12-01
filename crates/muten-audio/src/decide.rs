@@ -58,10 +58,11 @@ pub fn decide(
     }
     if policy.allow_unmute {
         if let Some(g) = grant {
-            if g.is_active(now_unix) {
+            if g.is_active_within_cap(now_unix, policy.max_unmute_minutes) {
                 return if observed.muted {
                     Decision::UnmuteForGrant {
-                        remaining_secs: g.remaining_secs(now_unix),
+                        remaining_secs: g
+                            .remaining_secs_within_cap(now_unix, policy.max_unmute_minutes),
                     }
                 } else {
                     Decision::LeaveUnmuted
@@ -175,6 +176,79 @@ mod tests {
         assert_eq!(
             decide(&p, mon(10), unmuted(), None, 1_000),
             Decision::Standby
+        );
+    }
+
+    #[test]
+    fn forged_far_future_grant_is_capped_by_policy() {
+        let p = Policy::starter();
+        let forged = Grant {
+            granted_at_unix: 1_000,
+            expires_at_unix: 1_000 + 10 * 365 * 24 * 60 * 60,
+            minutes: 1,
+        };
+        assert_eq!(
+            decide(&p, mon(10), unmuted(), Some(&forged), 1_000 + 29 * 60),
+            Decision::LeaveUnmuted
+        );
+        assert_eq!(
+            decide(&p, mon(10), muted(), Some(&forged), 1_000 + 10 * 60),
+            Decision::UnmuteForGrant {
+                remaining_secs: 20 * 60
+            }
+        );
+        assert_eq!(
+            decide(&p, mon(10), unmuted(), Some(&forged), 1_000 + 31 * 60),
+            Decision::MuteNow
+        );
+    }
+
+    #[test]
+    fn capped_expiry_boundary_is_not_honoured() {
+        let p = Policy::starter();
+        let forged = Grant {
+            granted_at_unix: 1_000,
+            expires_at_unix: 1_000 + 10 * 365 * 24 * 60 * 60,
+            minutes: 1,
+        };
+        assert_eq!(
+            decide(&p, mon(10), unmuted(), Some(&forged), 1_000 + 30 * 60),
+            Decision::MuteNow
+        );
+    }
+
+    #[test]
+    fn malformed_grants_are_never_honoured() {
+        let p = Policy::starter();
+        let backwards = Grant {
+            granted_at_unix: 1_000,
+            expires_at_unix: 999,
+            minutes: 1,
+        };
+        assert_eq!(
+            decide(&p, mon(10), unmuted(), Some(&backwards), 1_000),
+            Decision::MuteNow
+        );
+
+        let zero_minutes = Grant {
+            granted_at_unix: 1_000,
+            expires_at_unix: 1_000 + 30 * 60,
+            minutes: 0,
+        };
+        assert_eq!(
+            decide(&p, mon(10), unmuted(), Some(&zero_minutes), 1_000),
+            Decision::MuteNow
+        );
+    }
+
+    #[test]
+    fn zero_policy_cap_never_honours_grants() {
+        let mut p = Policy::starter();
+        p.max_unmute_minutes = 0;
+        let g = Grant::new(1_000, 30);
+        assert_eq!(
+            decide(&p, mon(10), unmuted(), Some(&g), 1_000),
+            Decision::MuteNow
         );
     }
 }
