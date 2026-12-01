@@ -40,6 +40,29 @@ impl Grant {
         self.expires_at_unix - now_unix
     }
 
+    /// The expiry instant after applying a policy's hard cap.
+    pub fn honoured_until(&self, max_unmute_minutes: u32) -> i64 {
+        let cap_secs = i64::from(max_unmute_minutes).saturating_mul(60);
+        self.expires_at_unix
+            .min(self.granted_at_unix.saturating_add(cap_secs))
+    }
+
+    /// A grant is active within the policy cap only when it is internally
+    /// plausible and strictly before its capped expiry instant.
+    pub fn is_active_within_cap(&self, now_unix: i64, max_unmute_minutes: u32) -> bool {
+        self.minutes > 0
+            && max_unmute_minutes > 0
+            && self.expires_at_unix > self.granted_at_unix
+            && now_unix >= self.granted_at_unix
+            && now_unix < self.honoured_until(max_unmute_minutes)
+    }
+
+    /// Seconds left after applying the policy cap.
+    pub fn remaining_secs_within_cap(&self, now_unix: i64, max_unmute_minutes: u32) -> i64 {
+        self.honoured_until(max_unmute_minutes)
+            .saturating_sub(now_unix)
+    }
+
     /// Load a grant file. A missing file is `Ok(None)`; a corrupt file
     /// is an error — silently treating corruption as "no grant" would
     /// hide tampering, and treating it as "grant" would be worse.
@@ -106,5 +129,60 @@ mod tests {
         let path = dir.path().join("grant.json");
         std::fs::write(&path, "{not json").unwrap();
         assert!(Grant::load(&path).is_err());
+    }
+
+    #[test]
+    fn honoured_until_applies_the_policy_cap() {
+        let forged = Grant {
+            granted_at_unix: 1_000,
+            expires_at_unix: 1_000 + 10 * 365 * 24 * 60 * 60,
+            minutes: 1,
+        };
+        assert_eq!(forged.honoured_until(30), 1_000 + 30 * 60);
+        assert!(forged.is_active_within_cap(1_000, 30));
+        assert!(forged.is_active_within_cap(1_000 + 29 * 60, 30));
+        assert!(!forged.is_active_within_cap(1_000 + 30 * 60, 30));
+        assert_eq!(
+            forged.remaining_secs_within_cap(1_000 + 10 * 60, 30),
+            20 * 60
+        );
+    }
+
+    #[test]
+    fn honoured_until_keeps_an_earlier_expiry() {
+        let g = Grant::new(1_000, 10);
+        assert_eq!(g.honoured_until(30), 1_000 + 10 * 60);
+        assert!(g.is_active_within_cap(1_000 + 9 * 60, 30));
+        assert!(!g.is_active_within_cap(1_000 + 10 * 60, 30));
+    }
+
+    #[test]
+    fn honoured_until_saturates_instead_of_overflowing() {
+        let g = Grant {
+            granted_at_unix: i64::MAX - 10,
+            expires_at_unix: i64::MAX,
+            minutes: 1,
+        };
+        assert_eq!(g.honoured_until(30), i64::MAX);
+    }
+
+    #[test]
+    fn implausible_grants_are_never_active_within_cap() {
+        let backwards = Grant {
+            granted_at_unix: 1_000,
+            expires_at_unix: 999,
+            minutes: 1,
+        };
+        assert!(!backwards.is_active_within_cap(1_000, 30));
+
+        let zero_minutes = Grant {
+            granted_at_unix: 1_000,
+            expires_at_unix: 1_000 + 30 * 60,
+            minutes: 0,
+        };
+        assert!(!zero_minutes.is_active_within_cap(1_000, 30));
+
+        let normal = Grant::new(1_000, 30);
+        assert!(!normal.is_active_within_cap(1_000, 0));
     }
 }
