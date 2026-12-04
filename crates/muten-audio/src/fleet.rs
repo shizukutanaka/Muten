@@ -460,7 +460,10 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// The display form of a policy hash: the first 12 hex characters,
 /// enough to tell two policies apart at a glance in a table.
 pub fn short_hash(sha256: &str) -> &str {
-    let end = sha256.len().min(12);
+    let mut end = sha256.len().min(12);
+    while !sha256.is_char_boundary(end) {
+        end -= 1;
+    }
     &sha256[..end]
 }
 
@@ -733,5 +736,16 @@ mod tests {
     fn short_hash_truncates_for_display() {
         assert_eq!(short_hash(SHA_A), "aaaaaaaaaaaa");
         assert_eq!(short_hash("abc"), "abc");
+    }
+
+    #[test]
+    fn short_hash_backs_off_to_a_char_boundary() {
+        assert_eq!(short_hash("aaaaaaaaaaaézzzzzzzz"), "aaaaaaaaaaa");
+    }
+
+    #[test]
+    fn short_hash_handles_leading_multibyte_characters() {
+        assert_eq!(short_hash("éaaaaaaaaaézzzz"), "éaaaaaaaaa");
+        assert_eq!(short_hash("ああああ"), "ああああ");
     }
 }
