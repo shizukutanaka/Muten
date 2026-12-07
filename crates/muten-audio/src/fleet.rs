@@ -400,7 +400,7 @@ fn read_log_text_with_cap(path: &Path, cap: u64) -> Result<String, Error> {
         return Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "{} is {size} bytes, over the {cap} byte limit for fleet-status;                  pass an excerpt of the log instead (analyze_log accepts excerpts)",
+                "{} is {size} bytes, over the {cap} byte limit for fleet-status; pass an excerpt of the log instead (analyze_log accepts excerpts)",
                 path.display()
             ),
         )));
