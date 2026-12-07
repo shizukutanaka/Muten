@@ -370,6 +370,49 @@ pub fn analyze_log(label: &str, text: &str) -> MachineStatus {
     }
 }
 
+/// The largest log file `fleet-status` will read whole into memory:
+/// 64 MiB. Audit lines run to a few hundred bytes each, so this
+/// leaves generous room for hundreds of thousands of events — years
+/// of operation — while stopping a multi-gigabyte file (a stray
+/// artifact dropped into the shared folder, say) from being
+/// expanded into memory wholesale.
+pub const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read a collected log file into memory, refusing files larger
+/// than [`MAX_LOG_BYTES`]. A refused file is reported with its
+/// name, actual size, the limit, and the remedy: pass an excerpt
+/// of the log instead — [`analyze_log`] handles excerpts formally
+/// (see [`ChainCheck::Excerpt`]), so nothing is lost by trimming.
+pub fn read_log_text(path: &Path) -> Result<String, Error> {
+    read_log_text_with_cap(path, MAX_LOG_BYTES)
+}
+
+fn read_log_text_with_cap(path: &Path, cap: u64) -> Result<String, Error> {
+    let size = std::fs::metadata(path)
+        .map_err(|e| {
+            Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to stat {}: {e}", path.display()),
+            ))
+        })?
+        .len();
+    if size > cap {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} is {size} bytes, over the {cap} byte limit for fleet-status;                  pass an excerpt of the log instead (analyze_log accepts excerpts)",
+                path.display()
+            ),
+        )));
+    }
+    std::fs::read_to_string(path).map_err(|e| {
+        Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to read {}: {e}", path.display()),
+        ))
+    })
+}
+
 /// The label a collected log is reported under: its file name
 /// without the extension (`pc-042.log` → `pc-042`).
 pub fn machine_label(path: &Path) -> String {
@@ -513,6 +556,35 @@ mod tests {
             }
         }
         std::fs::read_to_string(&path).unwrap()
+    }
+
+    #[test]
+    fn read_log_text_returns_small_file_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pc-1.log");
+        let content = "line one\nline two\n";
+        std::fs::write(&path, content).unwrap();
+        assert_eq!(read_log_text(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn read_log_text_rejects_file_over_cap_with_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pc-2.log");
+        std::fs::write(&path, "x".repeat(128)).unwrap();
+        let err = read_log_text_with_cap(&path, 64).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("pc-2.log"), "names the file: {msg}");
+        assert!(msg.contains("128"), "reports the actual size: {msg}");
+        assert!(msg.contains("64"), "reports the limit: {msg}");
+        assert!(msg.contains("excerpt"), "states the remedy: {msg}");
+    }
+
+    #[test]
+    fn read_log_text_missing_file_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-such.log");
+        assert!(read_log_text(&path).is_err());
     }
 
     #[test]

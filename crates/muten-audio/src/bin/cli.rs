@@ -12,8 +12,8 @@ use clap::{Parser, Subcommand};
 use muten_audio::audit::{verify_chain, AuditLog, Event, EventKind};
 use muten_audio::distribute::{fetcher_for_source, policy_sha256, refresh_policy, RefreshOutcome};
 use muten_audio::fleet::{
-    analyze_log, collect_log_paths, format_unix_utc, machine_label, short_hash, ChainCheck,
-    SyncStatus,
+    analyze_log, collect_log_paths, format_unix_utc, machine_label, read_log_text, short_hash,
+    ChainCheck, SyncStatus,
 };
 use muten_audio::grant::Grant;
 use muten_audio::pin::{generate_salt, PinRecord};
@@ -410,8 +410,7 @@ fn cmd_fleet_status(
     }
     let mut machines = Vec::new();
     for path in &paths {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let text = read_log_text(path)?;
         machines.push(analyze_log(&machine_label(path), &text));
     }
 
