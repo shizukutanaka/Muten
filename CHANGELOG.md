@@ -5,6 +5,30 @@ and [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Fixed — muten-audio: concurrent writers no longer fork the audit chain
+
+- The audit log has two writers by design — the resident agent holds
+  it open for life while CLI processes (`unmute`, `fetch-policy`)
+  append their own events — but `append` chained onto the head cached
+  at `open`. Any CLI append therefore forked the chain at the agent's
+  next event, and every later `open` failed: the agent could not
+  start again until the log was removed by hand. Measured with two
+  interleaved writers before the fix.
+- Writers now coordinate through `<audit-log>.lock` (atomic
+  `create_new`, the same std-only approximation as muten-overlay's
+  daemon lock — a real advisory lock is unavailable at MSRV 1.75
+  without new dependencies or unsafe code). `open` and `append` hold
+  it while scanning/recovering or syncing/writing; `append` re-syncs
+  with the file under the lock (full verify + torn-tail recovery,
+  same as `open`) whenever the length changed, and writes each line
+  in a single write. A lock left by a killed writer fails closed
+  with an error naming the file and the remedy; it is never silently
+  removed. An externally deleted log restarts at GENESIS on the next
+  append instead of chaining onto a head no file contains.
+- Tests: 99 unit (was 95; +4: interleaved writers, 4-thread
+  concurrent writers, held-lock behaviour, external delete) + 6 CLI
+  contract + 6 property, all passing.
+
 ### Added — muten-audio: fleet-status shows agents that stopped
 
 - `watch` now writes `agent_stopped` (with the error) to the audit

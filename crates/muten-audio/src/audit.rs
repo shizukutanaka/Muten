@@ -15,6 +15,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -104,69 +105,183 @@ pub enum AuditError {
 /// Append-only writer. Opening a log that already exists continues the
 /// chain from its last line; a corrupt existing tail is an error, not
 /// something to paper over.
+///
+/// The log has more than one writer by design: the long-running agent
+/// holds an `AuditLog` for its lifetime while short-lived CLI processes
+/// (unmute, fetch-policy) open the same path and append their own
+/// events. Writers coordinate through a lock file, `<log>.lock`,
+/// created atomically with `create_new`: `open` and every `append`
+/// hold it while they scan/recover or sync/write, and `append`
+/// re-syncs with the file under the lock, so an event always chains
+/// onto the file's true current head — never onto a head cached at
+/// open that another writer has since advanced (which used to fork
+/// the chain and make every later `open` fail). A real advisory lock
+/// (`flock`) is not available at this crate's MSRV without new
+/// dependencies or unsafe code, so — as with muten-overlay's daemon
+/// lock — the lock file does not clear itself if a holder is killed
+/// mid-operation; the error then names the file and the remedy rather
+/// than silently corrupting the chain.
 pub struct AuditLog {
     path: PathBuf,
     head: String,
+    /// File length as of the last scan or append by this handle; a
+    /// different length at append time means another writer has been
+    /// here and the chain must be re-synced before extending it.
+    len: u64,
+}
+
+/// How long `open`/`append` wait for another writer's lock before
+/// giving up: 200 retries at 10ms. The critical section is a scan plus
+/// one write — well under a second for any realistic log — so a lock
+/// that outlives the wait belongs to a holder that is no longer
+/// running.
+const LOCK_RETRY_LIMIT: u32 = 200;
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+/// RAII guard for the `<log>.lock` coordination file; the file is
+/// removed on drop.
+struct AuditLock {
+    path: PathBuf,
+}
+
+impl Drop for AuditLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Take the coordination lock for the log at `path`. Returns
+/// `Ok(None)` when the lock file cannot be created because the
+/// directory is missing or not writable — in that state no writer can
+/// append to the log either, so there is no chain to protect and the
+/// caller proceeds (its own file operations surface the real error).
+fn acquire_lock(path: &Path) -> Result<Option<AuditLock>, AuditError> {
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let mut attempts = 0;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                return Ok(Some(AuditLock { path: lock_path }));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if attempts >= LOCK_RETRY_LIMIT {
+                    let holder = std::fs::read_to_string(&lock_path).unwrap_or_default();
+                    return Err(AuditError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!(
+                            "audit log {} is locked by another writer (lock file {}, pid {} recorded inside); if that process has genuinely exited and this is a stale lock left by an unclean shutdown, remove the lock file and retry",
+                            path.display(),
+                            lock_path.display(),
+                            holder.trim(),
+                        ),
+                    )));
+                }
+                attempts += 1;
+                std::thread::sleep(LOCK_RETRY_INTERVAL);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Scan `path`, applying the recovery `open` has always done (a torn
+/// final line is truncated; a complete unterminated final line is
+/// terminated), and return the chain head and the file's length after
+/// any recovery. The caller must hold the coordination lock: recovery
+/// mutates the file. A missing file is an empty chain.
+fn scan_and_recover(path: &Path) -> Result<(String, u64), AuditError> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(("GENESIS".to_string(), 0));
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let scan = scan_chain_stream(BufReader::new(file))?;
+    if let Some(failure) = scan.failure {
+        if failure.terminated || failure.end_offset != scan.file_len {
+            if failure.invalid_utf8 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                )
+                .into());
+            }
+            return Err(AuditError::Broken {
+                line: failure.line,
+                reason: failure.reason,
+            });
+        }
+
+        // Only an unterminated final line may be recovered: everything
+        // before it has already verified, and the partial bytes are the
+        // signature of a crash during append rather than a complete edit.
+        let f = std::fs::OpenOptions::new().write(true).open(path)?;
+        f.set_len(failure.start_offset)?;
+        eprintln!(
+            "muten-audio: recovered torn audit tail in {} (resuming at {} events)",
+            path.display(),
+            scan.status.events
+        );
+        return Ok((scan.status.head, failure.start_offset));
+    }
+
+    if scan.file_len > 0 && !scan.ended_with_newline {
+        // A complete final line without its newline is intact, but a
+        // later append would concatenate onto it. Terminate it first.
+        let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
+        writeln!(f)?;
+        return Ok((scan.status.head, scan.file_len + 1));
+    }
+    Ok((scan.status.head, scan.file_len))
 }
 
 impl AuditLog {
     pub fn open(path: &Path) -> Result<AuditLog, AuditError> {
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(AuditLog {
-                    path: path.to_path_buf(),
-                    head: "GENESIS".to_string(),
-                });
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        let scan = scan_chain_stream(BufReader::new(file))?;
-        let head = if let Some(failure) = scan.failure {
-            if failure.terminated || failure.end_offset != scan.file_len {
-                if failure.invalid_utf8 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "stream did not contain valid UTF-8",
-                    )
-                    .into());
-                }
-                return Err(AuditError::Broken {
-                    line: failure.line,
-                    reason: failure.reason,
-                });
-            }
-
-            // Only an unterminated final line may be recovered: everything
-            // before it has already verified, and the partial bytes are the
-            // signature of a crash during append rather than a complete edit.
-            let f = std::fs::OpenOptions::new().write(true).open(path)?;
-            f.set_len(failure.start_offset)?;
-            eprintln!(
-                "muten-audio: recovered torn audit tail in {} (resuming at {} events)",
-                path.display(),
-                scan.status.events
-            );
-            scan.status.head
-        } else {
-            if scan.file_len > 0 && !scan.ended_with_newline {
-                // A complete final line without its newline is intact, but a
-                // later append would concatenate onto it. Terminate it first.
-                let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
-                writeln!(f)?;
-            }
-            scan.status.head
-        };
-
+        let _lock = acquire_lock(path)?;
+        let (head, len) = scan_and_recover(path)?;
         Ok(AuditLog {
             path: path.to_path_buf(),
             head,
+            len,
         })
     }
 
     /// Append one event; returns the new chain head hash.
+    ///
+    /// Holds the coordination lock and first re-syncs with the file:
+    /// if another writer appended (or the file vanished) since this
+    /// handle last looked, the chain is re-scanned — with the same
+    /// verification and torn-tail recovery as `open` — and the event
+    /// chains onto the true head. Extending a chain that no longer
+    /// verifies is an error, exactly as at `open`.
     pub fn append(&mut self, event: &Event) -> Result<String, AuditError> {
+        let _lock = acquire_lock(&self.path)?;
+        let changed = match std::fs::metadata(&self.path) {
+            Ok(md) => md.len() != self.len,
+            // Missing (rotation, cleanup) or unreadable: the re-scan
+            // sorts out which, and surfaces any real error.
+            Err(_) => true,
+        };
+        if changed {
+            let (head, len) = scan_and_recover(&self.path)?;
+            self.head = head;
+            self.len = len;
+        }
         let hash = line_hash(&self.head, event.ts_unix, event.kind, &event.detail);
         let line = ChainedLine {
             ts_unix: event.ts_unix,
@@ -175,11 +290,16 @@ impl AuditLog {
             prev: self.head.clone(),
             hash: hash.clone(),
         };
+        // One write for the whole line, newline included, so the bytes
+        // of two events can never interleave into a single line.
+        let mut bytes = serde_json::to_string(&line)?.into_bytes();
+        bytes.push(b'\n');
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
-        writeln!(f, "{}", serde_json::to_string(&line)?)?;
+        f.write_all(&bytes)?;
+        self.len += bytes.len() as u64;
         self.head = hash.clone();
         Ok(hash)
     }
@@ -521,5 +641,98 @@ mod tests {
         let status = verify_chain("").unwrap();
         assert_eq!(status.events, 0);
         assert_eq!(status.head, "GENESIS");
+    }
+
+    #[test]
+    fn two_writers_interleaved_appends_keep_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        // The agent opens at startup and holds the handle for life.
+        let mut agent = AuditLog::open(&path).unwrap();
+        agent.append(&ev(EventKind::AgentStarted)).unwrap();
+        // A CLI process opens the same log and appends its own event.
+        let mut cli = AuditLog::open(&path).unwrap();
+        cli.append(&ev(EventKind::UnmuteGranted)).unwrap();
+        drop(cli);
+        // The agent's next append must chain onto the CLI's event, not
+        // onto the head it cached at startup (that used to fork the
+        // chain and make every later open fail).
+        agent.append(&ev(EventKind::UnmutedForGrant)).unwrap();
+        // And a later CLI append still chains onto the agent's event.
+        let mut cli = AuditLog::open(&path).unwrap();
+        cli.append(&ev(EventKind::GrantExpired)).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let status = verify_chain(&text).unwrap();
+        assert_eq!(status.events, 4);
+        assert_eq!(status.head, cli.head());
+        drop(cli);
+        drop(agent);
+
+        // A fresh open (agent restart) works and continues the chain.
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(&ev(EventKind::AgentStopped)).unwrap();
+        let status = verify_chain(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(status.events, 5);
+    }
+
+    #[test]
+    fn concurrent_writers_keep_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    let mut log = AuditLog::open(&p).unwrap();
+                    for _ in 0..25 {
+                        log.append(&ev(EventKind::Muted)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let status = verify_chain(&text).unwrap();
+        assert_eq!(status.events, 100);
+    }
+
+    #[test]
+    fn held_lock_blocks_writers_until_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(&ev(EventKind::AgentStarted)).unwrap();
+        // Normal operation leaves no lock file behind.
+        let lock_path = dir.path().join("audit.log.lock");
+        assert!(!lock_path.exists());
+        // A lock left behind by a killed writer blocks with an error
+        // that names the remedy, instead of corrupting the chain.
+        std::fs::write(&lock_path, "4242").unwrap();
+        let err = log.append(&ev(EventKind::Muted)).unwrap_err();
+        assert!(err.to_string().contains("stale lock"), "{err}");
+        assert!(AuditLog::open(&path).is_err());
+        std::fs::remove_file(&lock_path).unwrap();
+        log.append(&ev(EventKind::Muted)).unwrap();
+        let status = verify_chain(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(status.events, 2);
+    }
+
+    #[test]
+    fn append_after_external_delete_restarts_at_genesis() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(&ev(EventKind::AgentStarted)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // The file vanished (rotation, cleanup): the next append starts
+        // a fresh chain instead of chaining onto a head that no longer
+        // exists in any file (which would not verify).
+        log.append(&ev(EventKind::Muted)).unwrap();
+        let status = verify_chain(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(status.events, 1);
+        assert_eq!(status.head, log.head());
     }
 }
