@@ -701,6 +701,94 @@ fn daemon_refuses_second_instance_on_same_audit_log_and_releases_lock_on_stop() 
     );
 }
 
+/// Regression guard for the cross-process sink race: the daemon lock
+/// only refuses a second *daemon*. A `monitor --audit-log <same path>`
+/// run while the daemon is live is a second writer the daemon lock
+/// never governed — before `ChainedFileSink` learned to coordinate
+/// (re-sync under a per-append lock), the monitor's events forked the
+/// chain: the daemon kept chaining onto its own cached head, `verify`
+/// reported the log TAMPERED, and the poisoned log refused every
+/// later open. With coordination, both writers' events land in one
+/// valid chain and the daemon's shutdown self-verification passes.
+#[cfg(unix)]
+#[test]
+fn monitor_against_live_daemon_log_keeps_chain_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let helper = write_fake_daemon_helper(dir.path());
+    let audit_log = dir.path().join("audit.log");
+    let stop_flag = dir.path().join("stop");
+    let windows_path = dir.path().join("windows.json");
+    let windows = format!(r#"[{{"id":"m1",{}}}]"#, &SCAM[1..SCAM.len() - 1]);
+    std::fs::write(&windows_path, windows).unwrap();
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_muten-overlay"))
+        .args([
+            "daemon",
+            helper.to_str().unwrap(),
+            "--audit-log",
+            audit_log.to_str().unwrap(),
+            "--interval-ms",
+            "50",
+            "--stop-flag",
+            stop_flag.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+
+    // Wait until the daemon is actually writing events (not merely
+    // started), so the monitor run below races a live writer.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let lines = std::fs::read_to_string(&audit_log)
+            .map(|t| t.lines().count())
+            .unwrap_or(0);
+        if lines >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon never wrote audit events"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // The second writer: a short-lived monitor run against the same
+    // log, while the daemon is still sweeping.
+    let monitor_status = Command::new(env!("CARGO_BIN_EXE_muten-overlay"))
+        .args([
+            "monitor",
+            windows_path.to_str().unwrap(),
+            "--audit-log",
+            audit_log.to_str().unwrap(),
+            "--sweeps",
+            "3",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run monitor");
+    assert_eq!(
+        monitor_status.code(),
+        Some(0),
+        "monitor against a live daemon's log must succeed, not corrupt it"
+    );
+
+    // Stop the daemon: its shutdown path re-verifies the whole log, so
+    // exit 0 proves the interleaved writes stayed one valid chain.
+    std::fs::write(&stop_flag, "").unwrap();
+    let daemon_status = daemon.wait().expect("daemon exits");
+    assert_eq!(
+        daemon_status.code(),
+        Some(0),
+        "daemon must stop gracefully with a verifiable log after the monitor run"
+    );
+
+    let (code, _) = run(&["verify", audit_log.to_str().unwrap()], "");
+    assert_eq!(code, 0, "the shared log must verify after both writers");
+}
+
 /// Regression guard: `--metrics` must reflect live activity *while the
 /// daemon is still running*, not only once at graceful shutdown. A daemon
 /// is meant to run for weeks; if the metrics file only existed/updated at

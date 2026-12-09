@@ -29,8 +29,9 @@
 use crate::monitor::{AuditEvent, AuditSink};
 use sha2::{Digest, Sha256};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// Canonical JSON serialization: sorts object keys lexicographically at every
 /// nesting level, uses no whitespace. This is the deterministic byte form fed
@@ -108,6 +109,29 @@ pub fn link_hash(
 /// A file-backed, hash-chained audit sink. Appends one JSONL line per
 /// event; holds the running head + seq behind a mutex so concurrent
 /// sweeps can't interleave a broken chain.
+///
+/// The log can have more than one *process* writing it: the overlay
+/// daemon holds a sink for its whole run while a short-lived
+/// `monitor --audit-log <same path>` invocation (or any other library
+/// consumer) can open the same path and append its own events.
+/// Writers coordinate through a lock file, `<log>.sink.lock`, created
+/// atomically with `create_new`: `open` and every `emit` hold it while
+/// they scan/recover or sync/write, and `emit` re-syncs with the file
+/// under the lock, so an event always chains onto the file's true
+/// current head — never onto a head cached at open that another writer
+/// has since advanced (which used to fork the chain: duplicate seqs,
+/// a `prev_hash` pointing at a superseded head, and a log no later
+/// `open` would accept). This mirrors `muten-audio`'s `AuditLog`
+/// coordination, with one deliberate difference: the lock file is
+/// `<log>.sink.lock`, not `<log>.lock`, because the overlay daemon
+/// already owns `<log>.lock` as its lifetime single-instance guard
+/// (see `acquire_daemon_lock` in the CLI) and the two must not
+/// collide. A real advisory lock (`flock`) is not available at this
+/// crate's MSRV without new dependencies or unsafe code, so — as with
+/// the daemon lock — the lock file does not clear itself if a holder
+/// is killed mid-operation; the error then names the file, the pid
+/// recorded inside, and the remedy rather than silently corrupting
+/// the chain.
 pub struct ChainedFileSink {
     path: PathBuf,
     state: Mutex<ChainState>,
@@ -116,6 +140,112 @@ pub struct ChainedFileSink {
 struct ChainState {
     head: String,
     seq: u64,
+    /// File length as of the last scan or append by this handle; a
+    /// different length at emit time means another writer has been
+    /// here and the chain must be re-synced before extending it.
+    len: u64,
+}
+
+/// How long `open`/`emit` wait for another writer's lock before
+/// giving up: 200 retries at 10ms (the same budget as `muten-audio`'s
+/// `AuditLog`). The critical section is a scan plus one write — well
+/// under a second for any realistic log — so a lock that outlives the
+/// wait belongs to a holder that is no longer running. The wait is
+/// bounded, so `emit` still honors the `AuditSink` contract of never
+/// blocking indefinitely.
+const LOCK_RETRY_LIMIT: u32 = 200;
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+/// RAII guard for the `<log>.sink.lock` coordination file; the file
+/// is removed on drop.
+struct SinkLock {
+    path: PathBuf,
+}
+
+impl Drop for SinkLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The coordination lock file for the log at `path`:
+/// `<path>.sink.lock` (distinct from the daemon's `<path>.lock`
+/// lifetime guard — see the [`ChainedFileSink`] docs).
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".sink.lock");
+    PathBuf::from(lock_os)
+}
+
+/// Take the coordination lock for the log at `path`. Returns
+/// `Ok(None)` when the lock file cannot be created because the
+/// directory is missing or not writable — in that state no writer can
+/// append to the log either, so there is no chain to protect and the
+/// caller proceeds (its own file operations surface the real error).
+fn acquire_lock(path: &Path) -> Result<Option<SinkLock>, ChainError> {
+    let lock_path = lock_path_for(path);
+    let mut attempts = 0;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                return Ok(Some(SinkLock { path: lock_path }));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if attempts >= LOCK_RETRY_LIMIT {
+                    let holder = std::fs::read_to_string(&lock_path).unwrap_or_default();
+                    return Err(ChainError::Io(format!(
+                        "audit log {} is locked by another writer (lock file {}, pid {} recorded inside); if that process has genuinely exited and this is a stale lock left by an unclean shutdown, remove the lock file and retry",
+                        path.display(),
+                        lock_path.display(),
+                        holder.trim(),
+                    )));
+                }
+                attempts += 1;
+                std::thread::sleep(LOCK_RETRY_INTERVAL);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(ChainError::Io(e.to_string())),
+        }
+    }
+}
+
+/// Scan `path`, applying the recovery `open` has always done (a torn
+/// final line is truncated), and return the chain `(head, seq)` plus
+/// the file's length after any recovery. The caller must hold the
+/// coordination lock: recovery mutates the file. A missing file is an
+/// empty chain.
+fn scan_and_recover(path: &Path) -> Result<(String, u64, u64), ChainError> {
+    if !path.is_file() {
+        return Ok((GENESIS.to_string(), 0, 0));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| ChainError::Io(e.to_string()))?;
+    match verify_chain(&text) {
+        Ok((count, head)) => Ok((head, count, text.len() as u64)),
+        Err(e) => match recover_torn_tail(&text) {
+            Some((prefix, count, head)) => {
+                // Truncate the partial tail so the next append
+                // continues a verifiable chain.
+                let len = prefix.len() as u64;
+                std::fs::write(path, &prefix).map_err(|e| ChainError::Io(e.to_string()))?;
+                eprintln!(
+                    "muten-overlay: recovered torn audit tail in {} (resuming at seq {count})",
+                    path.display()
+                );
+                Ok((head, count, len))
+            }
+            None => Err(e),
+        },
+    }
 }
 
 impl ChainedFileSink {
@@ -132,31 +262,14 @@ impl ChainedFileSink {
     /// log, preserving tamper-evidence (threat-model S3).
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, ChainError> {
         let path = path.into();
-        let (head, seq) = if path.is_file() {
-            let text = std::fs::read_to_string(&path).map_err(|e| ChainError::Io(e.to_string()))?;
-            match verify_chain(&text) {
-                Ok((count, head)) => (head, count),
-                Err(e) => match recover_torn_tail(&text) {
-                    Some((prefix, count, head)) => {
-                        // Truncate the partial tail so the next append
-                        // continues a verifiable chain.
-                        std::fs::write(&path, &prefix)
-                            .map_err(|e| ChainError::Io(e.to_string()))?;
-                        eprintln!(
-                            "muten-overlay: recovered torn audit tail in {} (resuming at seq {count})",
-                            path.display()
-                        );
-                        (head, count)
-                    }
-                    None => return Err(e),
-                },
-            }
-        } else {
-            (GENESIS.to_string(), 0)
-        };
+        // Hold the coordination lock while scanning/recovering, so two
+        // processes opening the same log can't both resume from (or
+        // both truncate to) the same prefix and then fork the chain.
+        let _lock = acquire_lock(&path)?;
+        let (head, seq, len) = scan_and_recover(&path)?;
         Ok(Self {
             path,
-            state: Mutex::new(ChainState { head, seq }),
+            state: Mutex::new(ChainState { head, seq, len }),
         })
     }
 
@@ -169,6 +282,50 @@ impl ChainedFileSink {
 impl AuditSink for ChainedFileSink {
     fn emit(&self, ev: &AuditEvent) {
         let mut st = self.state.lock().unwrap();
+        // Coordinate with other processes writing this log (see the
+        // struct docs). Best-effort, like every failure in this sink:
+        // a lock we can't take (e.g. a stale lock left by a killed
+        // writer) is reported on stderr and the event is skipped —
+        // never appended onto a possibly-advanced head, which would
+        // fork the chain.
+        let _lock = match acquire_lock(&self.path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                eprintln!(
+                    "muten-overlay: audit append failed for {}: {e}",
+                    self.path.display()
+                );
+                return;
+            }
+        };
+        // Re-sync with the file under the lock: if another writer
+        // appended (or the file vanished, e.g. rotation/cleanup)
+        // since this handle last looked, re-scan — with the same
+        // verification and torn-tail recovery as `open` — and chain
+        // onto the true head. Extending a chain that no longer
+        // verifies is refused, exactly as at `open`.
+        let changed = match std::fs::metadata(&self.path) {
+            Ok(md) => md.len() != st.len,
+            // Missing or unreadable: the re-scan sorts out which, and
+            // surfaces any real error.
+            Err(_) => true,
+        };
+        if changed {
+            match scan_and_recover(&self.path) {
+                Ok((head, seq, len)) => {
+                    st.head = head;
+                    st.seq = seq;
+                    st.len = len;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "muten-overlay: audit append failed for {}: {e}",
+                        self.path.display()
+                    );
+                    return;
+                }
+            }
+        }
         let hash = link_hash(
             &st.head,
             ev.timestamp_ms,
@@ -186,24 +343,32 @@ impl AuditSink for ChainedFileSink {
             "detail": ev.detail,
             "hash": hash,
         });
-        // Best-effort append; an IO failure here is logged to stderr
-        // rather than panicking the daemon (the sink is on the audit
-        // path, not the enforcement path).
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        // One write for the whole line, newline included, so the bytes
+        // of two events can never interleave into a single line. The
+        // cached state advances only once the line is actually in the
+        // file; an IO failure is logged to stderr rather than
+        // panicking the daemon (the sink is on the audit path, not the
+        // enforcement path).
+        let mut bytes = format!("{line}").into_bytes();
+        bytes.push(b'\n');
+        match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
+            .and_then(|mut f| f.write_all(&bytes))
         {
-            let _ = writeln!(f, "{line}");
-        } else {
-            eprintln!(
-                "muten-overlay: audit append failed for {}",
-                self.path.display()
-            );
-            return;
+            Ok(()) => {
+                st.head = hash;
+                st.seq += 1;
+                st.len += bytes.len() as u64;
+            }
+            Err(e) => {
+                eprintln!(
+                    "muten-overlay: audit append failed for {}: {e}",
+                    self.path.display()
+                );
+            }
         }
-        st.head = hash;
-        st.seq += 1;
     }
 }
 
@@ -885,6 +1050,126 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         std::fs::write(&p, text.replacen("\"x\":\"w1\"", "\"x\":\"evil\"", 1)).unwrap();
         assert!(ChainedFileSink::open(&p).is_err());
+    }
+
+    // ── Cross-process coordination (the muten-audio AuditLog race) ───
+    //
+    // A second sink instance on the same path models a second process
+    // exactly: each instance caches (head, seq) at open and appends to
+    // the shared file. Before coordination, interleaved emits forked
+    // the chain (duplicate seq, prev_hash pointing at a superseded
+    // head) and every later open refused the log.
+
+    #[test]
+    fn two_instances_interleaved_emit_keeps_chain_valid() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("audit.log");
+        // Writer A (the long-lived one) opens and emits.
+        let a = ChainedFileSink::open(&p).unwrap();
+        a.emit(&ev("overlay_blocked", "a1"));
+        // Writer B opens the SAME log while A is still live.
+        let b = ChainedFileSink::open(&p).unwrap();
+        b.emit(&ev("overlay_blocked", "b1"));
+        // A appends again: it must chain onto B's event, not onto the
+        // head A cached at its own last emit.
+        a.emit(&ev("overlay_blocked", "a2"));
+        b.emit(&ev("overlay_blocked", "b2"));
+        let text = std::fs::read_to_string(&p).unwrap();
+        let (count, head) = verify_chain(&text).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(head, b.head(), "last writer's head is the chain head");
+    }
+
+    #[test]
+    fn concurrent_instances_from_threads_keep_chain_valid() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("audit.log");
+        let a = std::sync::Arc::new(ChainedFileSink::open(&p).unwrap());
+        let b = std::sync::Arc::new(ChainedFileSink::open(&p).unwrap());
+        let mut handles = Vec::new();
+        for sink in [a, b] {
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    sink.emit(&ev("overlay_blocked", &format!("w{i}")));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&p).unwrap();
+        let (count, _) = verify_chain(&text).unwrap();
+        assert_eq!(count, 50, "no event lost or forked under concurrency");
+    }
+
+    #[test]
+    fn held_sink_lock_blocks_open_until_removed() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("audit.log");
+        // Normal operation leaves no coordination lock behind.
+        {
+            let sink = ChainedFileSink::open(&p).unwrap();
+            sink.emit(&ev("a", "w1"));
+        }
+        let lock_path = lock_path_for(&p);
+        assert!(!lock_path.exists());
+        // A lock left behind by a killed writer blocks with an error
+        // naming the holder pid and the remedy (takes the full retry
+        // budget, ~2s, before giving up).
+        std::fs::write(&lock_path, "4242").unwrap();
+        let err = match ChainedFileSink::open(&p) {
+            Ok(_) => panic!("open must refuse while the sink lock is held"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("stale lock"), "{err}");
+        assert!(err.to_string().contains("4242"), "{err}");
+        // Removing the stale lock unblocks.
+        std::fs::remove_file(&lock_path).unwrap();
+        assert!(ChainedFileSink::open(&p).is_ok());
+    }
+
+    #[test]
+    fn emit_skips_event_while_sink_lock_held() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("audit.log");
+        let sink = ChainedFileSink::open(&p).unwrap();
+        sink.emit(&ev("a", "w1"));
+        let head_before = sink.head();
+        // A foreign writer's lock is held: emit must skip the event
+        // (stderr only) rather than append onto a possibly-advanced
+        // head. Takes the full retry budget (~2s) before giving up.
+        let lock_path = lock_path_for(&p);
+        std::fs::write(&lock_path, "4242").unwrap();
+        sink.emit(&ev("b", "w2"));
+        assert_eq!(sink.head(), head_before, "skipped emit must not advance");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(verify_chain(&text).unwrap().0, 1);
+        // Once the lock clears, the same sink writes again.
+        std::fs::remove_file(&lock_path).unwrap();
+        sink.emit(&ev("b", "w2"));
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(verify_chain(&text).unwrap().0, 2);
+    }
+
+    #[test]
+    fn externally_deleted_log_restarts_from_genesis() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("audit.log");
+        let sink = ChainedFileSink::open(&p).unwrap();
+        sink.emit(&ev("a", "w1"));
+        sink.emit(&ev("a", "w2"));
+        // Rotation/cleanup removes the file under the live handle: the
+        // next emit re-syncs to the missing file and restarts the
+        // chain instead of chaining onto a head that no longer exists.
+        std::fs::remove_file(&p).unwrap();
+        sink.emit(&ev("b", "w3"));
+        let text = std::fs::read_to_string(&p).unwrap();
+        let (count, _) = verify_chain(&text).unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            text.contains("\"seq\":0"),
+            "restarted chain begins at seq 0"
+        );
     }
 
     #[test]

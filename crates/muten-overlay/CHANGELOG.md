@@ -16,6 +16,24 @@ dependencies. All constraints preserved: offline, pure, `forbid(unsafe_code)`,
 MSRV 1.75, 286 tests.
 
 ### Security
+- **Cross-process audit-chain fork via `monitor` against a live daemon's
+  log** (the muten-audio `AuditLog` head-race pattern, found in the overlay
+  sink). `ChainedFileSink` cached `(head, seq)` in memory at `open` with no
+  cross-process coordination, and the daemon's single-instance lock only
+  refused a second *daemon* — a `monitor --audit-log <same path>` run while
+  the daemon was live appended events chained onto the head it had read,
+  after which the daemon's own appends no longer chained onto the file's
+  tail: duplicate seqs, a forked `prev_hash`, `verify` reporting the log
+  TAMPERED, and every later `open` refusing the poisoned log (confirmed
+  end-to-end with the real binary). `ChainedFileSink` now coordinates like
+  `muten-audio`'s `AuditLog`: `open`/`emit` hold a `<log>.sink.lock`
+  `create_new` lock file (distinct from the daemon's `<log>.lock` lifetime
+  guard), `emit` re-syncs under the lock when the file changed (another
+  writer appended, or the file vanished) and chains onto the true head,
+  each line goes out in a single write, and cached state advances only on
+  a successful write. A held/stale lock fails closed with an error naming
+  the lock file, the recorded pid, and the remedy. 5 unit tests + 1 CLI
+  contract test (live daemon + monitor + verify). 1832 tests total.
 - **Stroked Latin letters (`ø`/`ł`/`đ`) were not folded** (confusable-fold
   letter-coverage audit, continuing the case-symmetry thread). `fold_char`
   covered Cyrillic/Greek look-alikes, accented Latin (now both cases), full-width,
