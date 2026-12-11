@@ -200,6 +200,46 @@ const DEFAULT_HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// avoid busy-spinning the CPU while waiting on a normal sub-second call.
 const HELPER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// Maximum bytes retained from each of the helper's stdout and stderr
+/// streams. A legitimate enumerate payload (a JSON array of the visible
+/// windows) is nowhere near this size; the cap exists so a broken or
+/// hostile helper that floods a pipe can't grow this process's memory
+/// without bound or stuff an arbitrary amount of text into an error
+/// message. The drain keeps *reading* past the cap (so the child never
+/// blocks on a full pipe) but stops *keeping* bytes.
+const MAX_HELPER_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Drain `pipe` to EOF on a background thread, retaining at most
+/// [`MAX_HELPER_OUTPUT_BYTES`]. Returns the retained bytes plus a flag
+/// telling the caller the stream produced more than the cap. Reading
+/// continues after the cap is hit so the child is never stalled by a
+/// full pipe.
+fn drain_pipe<R>(pipe: Option<R>) -> std::thread::JoinHandle<(Vec<u8>, bool)>
+where
+    R: std::io::Read + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut exceeded = false;
+        if let Some(mut p) = pipe {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = MAX_HELPER_OUTPUT_BYTES.saturating_sub(buf.len());
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                        if n > room {
+                            exceeded = true;
+                        }
+                    }
+                }
+            }
+        }
+        (buf, exceeded)
+    })
+}
+
 fn parse_enumerate_output(text: &str) -> Result<Vec<EnumeratedWindow>, ControllerError> {
     if let Ok(windows) = serde_json::from_str::<Vec<EnumeratedWindow>>(text) {
         return Ok(windows);
@@ -264,28 +304,8 @@ impl SubprocessController {
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let drain = |mut pipe: Option<std::process::ChildStdout>| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(p) = pipe.as_mut() {
-                    use std::io::Read;
-                    let _ = p.read_to_end(&mut buf);
-                }
-                buf
-            })
-        };
-        let drain_err = |mut pipe: Option<std::process::ChildStderr>| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(p) = pipe.as_mut() {
-                    use std::io::Read;
-                    let _ = p.read_to_end(&mut buf);
-                }
-                buf
-            })
-        };
-        let stdout_handle = drain(stdout_pipe);
-        let stderr_handle = drain_err(stderr_pipe);
+        let stdout_handle = drain_pipe(stdout_pipe);
+        let stderr_handle = drain_pipe(stderr_pipe);
 
         let start = std::time::Instant::now();
         let status = loop {
@@ -305,8 +325,23 @@ impl SubprocessController {
                 Err(e) => return Err(ControllerError::Enumerate(e.to_string())),
             }
         };
-        let stdout = stdout_handle.join().unwrap_or_default();
-        let stderr = stderr_handle.join().unwrap_or_default();
+        let (stdout, stdout_exceeded) = stdout_handle.join().unwrap_or_default();
+        let (mut stderr, stderr_exceeded) = stderr_handle.join().unwrap_or_default();
+        if stdout_exceeded {
+            // stdout is parsed as the protocol payload; a truncated
+            // document must not be silently fed to the JSON parser as if
+            // it were merely malformed input.
+            return Err(ControllerError::Enumerate(format!(
+                "helper stdout exceeded the {MAX_HELPER_OUTPUT_BYTES}-byte limit"
+            )));
+        }
+        if stderr_exceeded {
+            // stderr only ever becomes diagnostics, so keep the bounded
+            // prefix and mark it rather than failing the call outright.
+            stderr.extend_from_slice(
+                format!("\n[stderr truncated at {MAX_HELPER_OUTPUT_BYTES} bytes]").as_bytes(),
+            );
+        }
         Ok(std::process::Output {
             status,
             stdout,
@@ -689,5 +724,131 @@ mod tests {
             start.elapsed() < std::time::Duration::from_millis(500),
             "a fast helper must not be slowed down by the timeout machinery"
         );
+    }
+
+    /// Write an executable helper script whose `enumerate` verb emits
+    /// `stdout_bytes` bytes to stdout and `stderr_bytes` bytes to stderr
+    /// (as zeroes via `head -c /dev/zero`), then exits with `code`.
+    #[cfg(unix)]
+    fn flooding_helper(
+        dir: &std::path::Path,
+        stdout_bytes: usize,
+        stderr_bytes: usize,
+        code: u32,
+    ) -> String {
+        use std::io::Write;
+        let path = dir.join("flood.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             --probe) exit 0 ;;\n\
+             enumerate) head -c {stdout_bytes} /dev/zero; head -c {stderr_bytes} /dev/zero 1>&2; exit {code} ;;\n\
+             *) exit 1 ;;\n\
+             esac\n"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(script.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+            let mut perms = f.metadata().unwrap().permissions();
+            perms.set_mode(0o755);
+            drop(f);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A helper that floods stdout past the cap must fail enumerate with
+    /// an explicit over-limit reason — never a JSON parse error on the
+    /// truncated prefix, and never unbounded memory retention.
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_enumerate_fails_when_stdout_exceeds_cap() {
+        let _guard = SUBPROCESS_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let helper = flooding_helper(dir.path(), MAX_HELPER_OUTPUT_BYTES + 4096, 0, 0);
+        let c = SubprocessController::new(helper);
+        let err = c.enumerate().expect_err("over-cap stdout must fail");
+        match err {
+            ControllerError::Enumerate(msg) => {
+                assert!(
+                    msg.contains(&MAX_HELPER_OUTPUT_BYTES.to_string()),
+                    "error must name the byte limit, got: {msg}"
+                );
+                assert!(
+                    !msg.contains("bad helper JSON"),
+                    "over-limit stdout must not surface as a parse error: {msg}"
+                );
+            }
+            other => panic!("expected Enumerate error, got {other:?}"),
+        }
+    }
+
+    /// A helper that floods stderr past the cap and exits non-zero must
+    /// produce a bounded error message carrying a truncation marker, not
+    /// the unbounded stream.
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_enumerate_truncates_over_cap_stderr_in_error() {
+        let _guard = SUBPROCESS_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let helper = flooding_helper(dir.path(), 0, MAX_HELPER_OUTPUT_BYTES + 4096, 1);
+        let c = SubprocessController::new(helper);
+        let err = c.enumerate().expect_err("exit-1 helper must fail");
+        match err {
+            ControllerError::Enumerate(msg) => {
+                let marker = format!("[stderr truncated at {MAX_HELPER_OUTPUT_BYTES} bytes]");
+                assert!(msg.contains(&marker), "error must carry the marker: {msg:?}");
+                assert!(
+                    msg.len() <= MAX_HELPER_OUTPUT_BYTES + marker.len() + 8,
+                    "error message must stay bounded, got {} bytes",
+                    msg.len()
+                );
+            }
+            other => panic!("expected Enumerate error, got {other:?}"),
+        }
+    }
+
+    /// Boundary: stdout of exactly [`MAX_HELPER_OUTPUT_BYTES`] is *not*
+    /// over the cap, so a valid payload of that size keeps parsing
+    /// unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_enumerate_accepts_payload_at_exactly_the_cap() {
+        let _guard = SUBPROCESS_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // Build a valid one-element payload that is exactly the cap:
+        // a fixed ASCII prefix/suffix plus a run of 'a's as the title.
+        let prefix = r#"[{"id":"w1","window":{"title":""#;
+        let suffix = r#"","url":null,"coverage_percent":100,"topmost":true,"has_close_button":false,"blocks_input":true,"origin":"unsolicited","age_ms":200}}]"#;
+        let pad = MAX_HELPER_OUTPUT_BYTES - prefix.len() - suffix.len();
+        use std::io::Write;
+        let path = dir.path().join("boundary.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             --probe) exit 0 ;;\n\
+             enumerate) printf '%s' '{prefix}'; head -c {pad} /dev/zero | tr '\\000' 'a'; printf '%s' '{suffix}'; exit 0 ;;\n\
+             *) exit 1 ;;\n\
+             esac\n"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(script.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+            let mut perms = f.metadata().unwrap().permissions();
+            perms.set_mode(0o755);
+            drop(f);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        let c = SubprocessController::new(path.to_string_lossy().into_owned());
+        let windows = c
+            .enumerate()
+            .expect("a payload at exactly the cap must still parse");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window.title.len(), pad);
+        assert!(windows[0].window.title.chars().all(|ch| ch == 'a'));
     }
 }
