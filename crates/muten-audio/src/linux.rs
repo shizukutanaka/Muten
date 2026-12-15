@@ -34,6 +34,7 @@ use std::process::Command;
 
 use crate::agent::AudioBackend;
 use crate::decide::Observed;
+use crate::process::{output_capped, stderr_text, stdout_exceeded_message};
 use crate::{Error, Result};
 
 /// The captured result of one external command invocation.
@@ -63,14 +64,17 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&mut self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        let out = Command::new(program)
-            .args(args)
-            .output()
+        let mut command = Command::new(program);
+        command.args(args);
+        let out = output_capped(&mut command)
             .map_err(|e| Error::Backend(format!("failed to launch {program}: {e}")))?;
+        if out.stdout_exceeded {
+            return Err(Error::Backend(stdout_exceeded_message(program)));
+        }
         Ok(CommandOutput {
             success: out.status.success(),
             stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            stderr: stderr_text(&out.stderr, out.stderr_exceeded),
         })
     }
 }
@@ -536,6 +540,86 @@ mod tests {
         let err = backend.set_mute(true).unwrap_err().to_string();
         assert!(err.contains("set-mute"), "error: {err}");
         assert!(err.contains("fake tool failure"), "error: {err}");
+    }
+
+    // ---- production runner output bounds ----
+
+    #[cfg(unix)]
+    #[test]
+    fn system_runner_small_output_behaviour_is_unchanged() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::process::test_support::shell_script(
+            dir.path(),
+            "normal.sh",
+            "#!/bin/sh\nprintf ' stdout-text \\n'\nprintf ' stderr-text \\n' 1>&2\nexit 0\n",
+        );
+        let mut runner = SystemRunner;
+        let out = runner.run(&script, &[]).unwrap();
+        assert!(out.success);
+        assert_eq!(out.stdout, "stdout-text");
+        assert_eq!(out.stderr, "stderr-text");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_runner_fails_explicitly_when_stdout_exceeds_cap() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::process::test_support::flooding_script(
+            dir.path(),
+            "stdout-flood.sh",
+            crate::process::MAX_HELPER_OUTPUT_BYTES + 4096,
+            0,
+            0,
+        );
+        let mut runner = SystemRunner;
+        let err = runner.run(&script, &[]).unwrap_err().to_string();
+        assert!(
+            err.contains("stdout exceeded"),
+            "error must identify the stream: {err}"
+        );
+        assert!(
+            err.contains(&crate::process::MAX_HELPER_OUTPUT_BYTES.to_string()),
+            "error must name the byte limit: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_runner_bounds_over_cap_stderr() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::process::test_support::flooding_script(
+            dir.path(),
+            "stderr-flood.sh",
+            0,
+            crate::process::MAX_HELPER_OUTPUT_BYTES + 4096,
+            1,
+        );
+        let mut runner = SystemRunner;
+        let out = runner.run(&script, &[]).unwrap();
+        assert!(!out.success);
+        let marker = format!(
+            "[stderr truncated at {} bytes]",
+            crate::process::MAX_HELPER_OUTPUT_BYTES
+        );
+        assert!(
+            out.stderr.contains(&marker),
+            "stderr must carry the marker: {:?}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.len() <= crate::process::MAX_HELPER_OUTPUT_BYTES + marker.len() + 8,
+            "stderr must stay bounded, got {} bytes",
+            out.stderr.len()
+        );
     }
 
     // ---- the watchdog over the Linux backend ----

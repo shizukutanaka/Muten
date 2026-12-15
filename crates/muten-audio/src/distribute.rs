@@ -35,6 +35,7 @@ use std::process::Command;
 use sha2::{Digest, Sha256};
 
 use crate::policy::Policy;
+use crate::process::{output_capped, stderr_text, stdout_exceeded_message};
 use crate::{Error, Result};
 
 /// A place a policy can be pulled from.
@@ -100,25 +101,29 @@ impl PolicyFetcher for HelperFetcher {
                 .unwrap_or(0)
         ));
         let result = (|| {
-            let out = Command::new(&self.powershell)
-                .args([
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    &self.script.to_string_lossy(),
-                    &self.url,
-                    &tmp.to_string_lossy(),
-                ])
-                .output()
-                .map_err(|e| {
-                    Error::Backend(format!("failed to launch policy fetch helper: {e}"))
-                })?;
+            let mut command = Command::new(&self.powershell);
+            command.args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &self.script.to_string_lossy(),
+                &self.url,
+                &tmp.to_string_lossy(),
+            ]);
+            let out = output_capped(&mut command).map_err(|e| {
+                Error::Backend(format!("failed to launch policy fetch helper: {e}"))
+            })?;
+            if out.stdout_exceeded {
+                return Err(Error::Backend(stdout_exceeded_message(
+                    "policy fetch helper",
+                )));
+            }
             if !out.status.success() {
                 return Err(Error::Backend(format!(
                     "policy fetch helper exited with {}: {}",
                     out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    stderr_text(&out.stderr, out.stderr_exceeded)
                 )));
             }
             std::fs::read(&tmp)
@@ -381,6 +386,102 @@ mod tests {
         assert_eq!(
             sanitize_source_label("https://example.com/a@b/policy.json"),
             "https://example.com/a@b/policy.json"
+        );
+    }
+
+    // ---- helper subprocess output bounds ----
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_fetcher_small_output_behaviour_is_unchanged() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let helper = crate::process::test_support::shell_script(
+            dir.path(),
+            "normal-fetcher.sh",
+            r#"#!/bin/sh
+printf '%s' '{"version":1,"enforce":false}' > "$7"
+exit 0
+"#,
+        );
+        let fetcher = HelperFetcher {
+            powershell: helper,
+            script: "policy-fetch.ps1".into(),
+            url: "https://example.com/policy.json".into(),
+        };
+
+        assert_eq!(
+            fetcher.fetch().unwrap(),
+            br#"{"version":1,"enforce":false}"#.to_vec()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_fetcher_fails_explicitly_when_stdout_exceeds_cap() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let helper = crate::process::test_support::flooding_script(
+            dir.path(),
+            "stdout-flood.sh",
+            crate::process::MAX_HELPER_OUTPUT_BYTES + 4096,
+            0,
+            0,
+        );
+        let fetcher = HelperFetcher {
+            powershell: helper,
+            script: "policy-fetch.ps1".into(),
+            url: "https://example.com/policy.json".into(),
+        };
+
+        let err = fetcher.fetch().unwrap_err().to_string();
+        assert!(
+            err.contains("policy fetch helper stdout exceeded"),
+            "error must identify the helper and stream: {err}"
+        );
+        assert!(
+            err.contains(&crate::process::MAX_HELPER_OUTPUT_BYTES.to_string()),
+            "error must name the byte limit: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_fetcher_bounds_over_cap_stderr_in_error() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let helper = crate::process::test_support::flooding_script(
+            dir.path(),
+            "stderr-flood.sh",
+            0,
+            crate::process::MAX_HELPER_OUTPUT_BYTES + 4096,
+            1,
+        );
+        let fetcher = HelperFetcher {
+            powershell: helper,
+            script: "policy-fetch.ps1".into(),
+            url: "https://example.com/policy.json".into(),
+        };
+
+        let err = fetcher.fetch().unwrap_err().to_string();
+        let marker = format!(
+            "[stderr truncated at {} bytes]",
+            crate::process::MAX_HELPER_OUTPUT_BYTES
+        );
+        assert!(
+            err.contains(&marker),
+            "error must carry the marker: {err:?}"
+        );
+        assert!(
+            err.len() <= crate::process::MAX_HELPER_OUTPUT_BYTES + marker.len() + 128,
+            "error message must stay bounded, got {} bytes",
+            err.len()
         );
     }
 }
