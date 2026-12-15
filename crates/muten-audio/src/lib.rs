@@ -28,6 +28,7 @@ pub mod grant;
 pub mod linux;
 pub mod pin;
 pub mod policy;
+pub(crate) mod process;
 pub mod time;
 
 pub use agent::{AudioBackend, HelperBackend, Watch, WatchPaths};

@@ -15,6 +15,7 @@ use crate::decide::{decide, Decision, Observed};
 use crate::distribute::{refresh_policy, PolicyFetcher, RefreshOutcome};
 use crate::grant::Grant;
 use crate::policy::Policy;
+use crate::process::{output_capped, stderr_text, stdout_exceeded_message};
 use crate::time::local_from_unix;
 use crate::{Error, Result};
 
@@ -63,22 +64,25 @@ impl HelperBackend {
     }
 
     fn invoke(&mut self, action: &str) -> Result<String> {
-        let out = Command::new(&self.powershell)
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                &self.script.to_string_lossy(),
-                action,
-            ])
-            .output()
+        let mut command = Command::new(&self.powershell);
+        command.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &self.script.to_string_lossy(),
+            action,
+        ]);
+        let out = output_capped(&mut command)
             .map_err(|e| Error::Backend(format!("failed to launch helper: {e}")))?;
+        if out.stdout_exceeded {
+            return Err(Error::Backend(stdout_exceeded_message("helper")));
+        }
         if !out.status.success() {
             return Err(Error::Backend(format!(
                 "helper action {action:?} exited with {}: {}",
                 out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
+                stderr_text(&out.stderr, out.stderr_exceeded)
             )));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -499,6 +503,128 @@ mod tests {
         let last = text.lines().last().unwrap();
         assert!(last.contains("\"agent_stopped\""), "{last}");
         assert!(last.contains("set_mute failed"), "{last}");
+    }
+
+    // ---- helper subprocess output bounds ----
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_backend_small_output_behaviour_is_unchanged() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let helper = crate::process::test_support::shell_script(
+            dir.path(),
+            "normal-helper.sh",
+            r#"#!/bin/sh
+case "$6" in
+get) printf '%s' '{"muted":true,"volume":0.42}' ;;
+mute|unmute) exit 0 ;;
+*) exit 1 ;;
+esac
+"#,
+        );
+        let mut backend = HelperBackend {
+            powershell: helper,
+            script: "audio-helper.ps1".into(),
+        };
+
+        let state = backend.get_state().unwrap();
+        assert!(state.muted);
+        assert_eq!(state.volume_percent, Some(42));
+        backend.set_mute(true).unwrap();
+        backend.set_mute(false).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_backend_accepts_valid_stdout_at_exactly_the_cap() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = "{\"muted\":true,\"volume\":0.42,\"pad\":\"";
+        let suffix = "\"}";
+        let pad = crate::process::MAX_HELPER_OUTPUT_BYTES - prefix.len() - suffix.len();
+        let body = format!(
+            "#!/bin/sh\nprintf '%s' '{prefix}'\nhead -c {pad} /dev/zero | tr '\\000' 'a'\nprintf '%s' '{suffix}'\nexit 0\n"
+        );
+        let helper =
+            crate::process::test_support::shell_script(dir.path(), "exact-cap-json.sh", &body);
+        let mut backend = HelperBackend {
+            powershell: helper,
+            script: "audio-helper.ps1".into(),
+        };
+
+        let state = backend.get_state().unwrap();
+        assert!(state.muted);
+        assert_eq!(state.volume_percent, Some(42));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_backend_fails_explicitly_when_stdout_exceeds_cap() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let helper = crate::process::test_support::flooding_script(
+            dir.path(),
+            "stdout-flood.sh",
+            crate::process::MAX_HELPER_OUTPUT_BYTES + 4096,
+            0,
+            0,
+        );
+        let mut backend = HelperBackend {
+            powershell: helper,
+            script: "audio-helper.ps1".into(),
+        };
+
+        let err = backend.get_state().unwrap_err().to_string();
+        assert!(
+            err.contains(&crate::process::MAX_HELPER_OUTPUT_BYTES.to_string()),
+            "error must name the byte limit: {err}"
+        );
+        assert!(
+            !err.contains("unparseable state"),
+            "over-limit stdout must not surface as a truncated JSON parse error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_backend_bounds_over_cap_stderr_in_error() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let helper = crate::process::test_support::flooding_script(
+            dir.path(),
+            "stderr-flood.sh",
+            0,
+            crate::process::MAX_HELPER_OUTPUT_BYTES + 4096,
+            1,
+        );
+        let mut backend = HelperBackend {
+            powershell: helper,
+            script: "audio-helper.ps1".into(),
+        };
+
+        let err = backend.set_mute(true).unwrap_err().to_string();
+        let marker = format!(
+            "[stderr truncated at {} bytes]",
+            crate::process::MAX_HELPER_OUTPUT_BYTES
+        );
+        assert!(
+            err.contains(&marker),
+            "error must carry the marker: {err:?}"
+        );
+        assert!(
+            err.len() <= crate::process::MAX_HELPER_OUTPUT_BYTES + marker.len() + 128,
+            "error message must stay bounded, got {} bytes",
+            err.len()
+        );
     }
 
     // ---- central policy distribution (intake) ----
