@@ -81,6 +81,15 @@ fn write_canonical(out: &mut Vec<u8>, v: &serde_json::Value) {
 /// First event's `prev_hash`: 32 zero bytes as hex.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+/// The largest audit log file the sink will read whole into memory:
+/// 64 MiB. Audit lines run to a few hundred bytes each, so this leaves
+/// generous room for hundreds of thousands of events while stopping a
+/// stray multi-gigabyte file from being expanded into memory wholesale.
+/// This deliberately matches `muten-audio`'s fleet-status
+/// `MAX_LOG_BYTES` (64 MiB), keeping the same resource bound across the
+/// two crates' audit-log readers.
+pub const MAX_AUDIT_LOG_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Compute one link's hash from its predecessor + the event content.
 #[must_use]
 pub fn link_hash(
@@ -219,16 +228,41 @@ fn acquire_lock(path: &Path) -> Result<Option<SinkLock>, ChainError> {
     }
 }
 
+/// Read an audit log into memory, refusing files larger than `cap`.
+/// The size is checked from metadata before reading so an oversized
+/// file is never expanded wholesale into memory. The refusal names the
+/// path, actual size, limit, and remedy: rotate or archive the log
+/// before opening it. Truncating and accepting a prefix instead would
+/// silently turn the hash chain into a different chain, so oversize is
+/// always an error rather than a partial read.
+fn read_audit_log_text_with_cap(path: &Path, cap: u64) -> Result<String, ChainError> {
+    let size = std::fs::metadata(path)
+        .map_err(|e| ChainError::Io(format!("failed to stat {}: {e}", path.display())))?
+        .len();
+    if size > cap {
+        return Err(ChainError::Io(format!(
+            "audit log {} is {size} bytes, over the {cap} byte limit; rotate or archive the log before opening it",
+            path.display(),
+        )));
+    }
+    std::fs::read_to_string(path)
+        .map_err(|e| ChainError::Io(format!("failed to read {}: {e}", path.display())))
+}
+
 /// Scan `path`, applying the recovery `open` has always done (a torn
 /// final line is truncated), and return the chain `(head, seq)` plus
 /// the file's length after any recovery. The caller must hold the
 /// coordination lock: recovery mutates the file. A missing file is an
 /// empty chain.
 fn scan_and_recover(path: &Path) -> Result<(String, u64, u64), ChainError> {
+    scan_and_recover_with_cap(path, MAX_AUDIT_LOG_BYTES)
+}
+
+fn scan_and_recover_with_cap(path: &Path, cap: u64) -> Result<(String, u64, u64), ChainError> {
     if !path.is_file() {
         return Ok((GENESIS.to_string(), 0, 0));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| ChainError::Io(e.to_string()))?;
+    let text = read_audit_log_text_with_cap(path, cap)?;
     match verify_chain(&text) {
         Ok((count, head)) => Ok((head, count, text.len() as u64)),
         Err(e) => match recover_torn_tail(&text) {
@@ -672,12 +706,21 @@ pub fn rotate_log(
     new_path: impl AsRef<std::path::Path>,
     timestamp_ms: u64,
 ) -> Result<ChainedFileSink, ChainError> {
+    rotate_log_with_cap(old_path, new_path, timestamp_ms, MAX_AUDIT_LOG_BYTES)
+}
+
+fn rotate_log_with_cap(
+    old_path: impl AsRef<std::path::Path>,
+    new_path: impl AsRef<std::path::Path>,
+    timestamp_ms: u64,
+    cap: u64,
+) -> Result<ChainedFileSink, ChainError> {
     let old_path = old_path.as_ref();
     let new_path = new_path.as_ref();
 
     // Verify the old log before trusting its head.
     let old_text = if old_path.is_file() {
-        std::fs::read_to_string(old_path).map_err(|e| ChainError::Io(e.to_string()))?
+        read_audit_log_text_with_cap(old_path, cap)?
     } else {
         String::new()
     };
@@ -889,6 +932,70 @@ mod tests {
         let (count, head) = verify_chain("").unwrap();
         assert_eq!(count, 0);
         assert_eq!(head, GENESIS);
+    }
+
+    #[test]
+    fn capped_audit_log_read_rejects_over_cap_with_reason() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("audit-large.log");
+        std::fs::write(&p, "x".repeat(128)).unwrap();
+        let err = read_audit_log_text_with_cap(&p, 64).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("audit-large.log"), "names the file: {msg}");
+        assert!(msg.contains("128"), "reports the actual size: {msg}");
+        assert!(msg.contains("64"), "reports the limit: {msg}");
+        assert!(
+            msg.contains("rotate or archive"),
+            "states the remedy: {msg}"
+        );
+    }
+
+    #[test]
+    fn capped_audit_log_read_accepts_normal_log_and_open_verifies() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("audit.log");
+        {
+            let sink = ChainedFileSink::open(&p).unwrap();
+            sink.emit(&ev("overlay_blocked", "w1"));
+            sink.emit(&ev("overlay_suspicious", "w2"));
+        }
+        let len = std::fs::metadata(&p).unwrap().len();
+        let text = read_audit_log_text_with_cap(&p, len).unwrap();
+        let (count, _) = verify_chain(&text).unwrap();
+        assert_eq!(count, 2);
+        let sink = ChainedFileSink::open(&p).unwrap();
+        sink.emit(&ev("overlay_blocked", "w3"));
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(verify_chain(&text).unwrap().0, 3);
+    }
+
+    #[test]
+    fn scan_and_recover_with_cap_rejects_oversized_log_without_truncating() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("audit.log");
+        {
+            let sink = ChainedFileSink::open(&p).unwrap();
+            sink.emit(&ev("overlay_blocked", "w1"));
+        }
+        let original = std::fs::read(&p).unwrap();
+        let cap = original.len() as u64 - 1;
+        let err = scan_and_recover_with_cap(&p, cap).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("audit.log"), "names the file: {msg}");
+        assert!(
+            msg.contains(&original.len().to_string()),
+            "reports the actual size: {msg}"
+        );
+        assert!(msg.contains(&cap.to_string()), "reports the limit: {msg}");
+        assert!(
+            msg.contains("rotate or archive"),
+            "states the remedy: {msg}"
+        );
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            original,
+            "oversize refusal must not recover or truncate the log"
+        );
     }
 
     #[test]
@@ -1501,6 +1608,34 @@ mod tests {
         let new_text2 = std::fs::read_to_string(&new_p).unwrap();
         let (new_count2, _) = verify_chain(&new_text2).unwrap();
         assert_eq!(new_count2, 2); // rotation marker + w3
+    }
+
+    #[test]
+    fn rotate_log_with_cap_rejects_oversized_old_log_with_reason() {
+        let dir = TempDir::new().unwrap();
+        let old_p = dir.path().join("audit-old.log");
+        let new_p = dir.path().join("audit-new.log");
+        let sink = ChainedFileSink::open(&old_p).unwrap();
+        sink.emit(&ev("overlay_blocked", "w1"));
+        let size = std::fs::metadata(&old_p).unwrap().len();
+        let cap = size - 1;
+
+        let err = match rotate_log_with_cap(&old_p, &new_p, 2_000, cap) {
+            Ok(_) => panic!("oversized old log must be refused"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("audit-old.log"), "names the file: {msg}");
+        assert!(
+            msg.contains(&size.to_string()),
+            "reports the actual size: {msg}"
+        );
+        assert!(msg.contains(&cap.to_string()), "reports the limit: {msg}");
+        assert!(
+            msg.contains("rotate or archive"),
+            "states the remedy: {msg}"
+        );
+        assert!(!new_p.exists(), "refusal must not create the new log");
     }
 
     #[test]
