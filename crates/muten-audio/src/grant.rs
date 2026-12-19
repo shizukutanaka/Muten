@@ -8,7 +8,29 @@
 //! on the next poll after expiry. Grants are never extended by the
 //! agent; a new grant needs the PIN again.
 
+use std::io::Read;
+
 use serde::{Deserialize, Serialize};
+
+/// The largest grant input accepted by the agent: 16 MiB, matching the
+/// policy input boundary. Legitimate grants are small JSON documents.
+pub const MAX_GRANT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_grant_bytes<R: Read>(reader: R) -> Result<Vec<u8>, crate::Error> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_GRANT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_GRANT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "grant input is too large: at least {} bytes, over the {MAX_GRANT_BYTES}-byte limit",
+                bytes.len()
+            ),
+        )
+        .into());
+    }
+    Ok(bytes)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,8 +89,11 @@ impl Grant {
     /// is an error — silently treating corruption as "no grant" would
     /// hide tampering, and treating it as "grant" would be worse.
     pub fn load(path: &std::path::Path) -> Result<Option<Grant>, crate::Error> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let bytes = read_grant_bytes(file)?;
+                Ok(Some(serde_json::from_slice(&bytes)?))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -129,6 +154,34 @@ mod tests {
         let path = dir.path().join("grant.json");
         std::fs::write(&path, "{not json").unwrap();
         assert!(Grant::load(&path).is_err());
+    }
+
+    fn padded_grant_bytes(total_len: usize) -> Vec<u8> {
+        let mut bytes = br#"{"granted_at_unix":1000,"expires_at_unix":1600,"minutes":10}"#.to_vec();
+        assert!(total_len >= bytes.len());
+        bytes.resize(total_len, b' ');
+        bytes
+    }
+
+    #[test]
+    fn load_rejects_grant_over_size_cap_with_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grant.json");
+        std::fs::write(&path, padded_grant_bytes(MAX_GRANT_BYTES as usize + 1)).unwrap();
+
+        let err = Grant::load(&path).unwrap_err().to_string();
+        assert!(err.contains("grant input is too large"), "{err}");
+        assert!(err.contains(&MAX_GRANT_BYTES.to_string()), "{err}");
+    }
+
+    #[test]
+    fn load_accepts_grant_at_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grant.json");
+        std::fs::write(&path, padded_grant_bytes(MAX_GRANT_BYTES as usize)).unwrap();
+
+        let grant = Grant::load(&path).unwrap().unwrap();
+        assert_eq!(grant, Grant::new(1_000, 10));
     }
 
     #[test]
