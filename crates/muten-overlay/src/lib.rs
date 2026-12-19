@@ -78,6 +78,13 @@ pub use triage::{priority_of_score, priority_score, response_priority, ResponseP
 
 use serde::{Deserialize, Serialize};
 
+fn deserialize_coverage_percent<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(u64::deserialize(deserializer)?.min(100) as u8)
+}
+
 /// How the window came to exist, as best the enumerator can tell.
 /// Unsolicited pop-ups are far more likely to be scams than windows
 /// the user explicitly opened.
@@ -111,6 +118,7 @@ pub struct OverlayWindow {
     /// Source URL/host if this is a browser surface (lower-cased).
     pub url: Option<String>,
     /// Percent of the active display covered (0..=100).
+    #[serde(deserialize_with = "deserialize_coverage_percent")]
     pub coverage_percent: u8,
     /// Always-on-top / topmost flag.
     pub topmost: bool,
@@ -4298,6 +4306,43 @@ mod tests {
             classify(&empty, &Ruleset::default()).decision,
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn coverage_percent_json_is_normalized_to_documented_range() {
+        for (input, expected) in [(150, 100), (300, 100), (100, 100), (90, 90), (0, 0)] {
+            let json = format!(r#"{{"title":"x","coverage_percent":{input}}}"#);
+            let w: OverlayWindow = serde_json::from_str(&json).unwrap();
+            assert_eq!(w.coverage_percent, expected, "input {input}");
+        }
+    }
+
+    #[test]
+    fn coverage_percent_json_rejects_negative_and_fractional_values() {
+        for input in ["-1", "85.5"] {
+            let json = format!(r#"{{"title":"x","coverage_percent":{input}}}"#);
+            assert!(
+                serde_json::from_str::<OverlayWindow>(&json).is_err(),
+                "input {input} must remain a deserialization error"
+            );
+        }
+    }
+
+    #[test]
+    fn clamped_coverage_classification_matches_exactly_full_coverage() {
+        let clamped: OverlayWindow =
+            serde_json::from_str(r#"{"title":"x","coverage_percent":150,"has_close_button":true}"#)
+                .unwrap();
+        let full = OverlayWindow {
+            title: "x".into(),
+            coverage_percent: 100,
+            has_close_button: true,
+            ..Default::default()
+        };
+        let rules = Ruleset::default();
+        let clamped_verdict = classify(&clamped, &rules);
+        assert!(clamped_verdict.signals.iter().any(|s| s == "fullscreen"));
+        assert_eq!(clamped_verdict, classify(&full, &rules));
     }
 
     // ── input_trap composite "screen lock" signal ───────────────
