@@ -887,9 +887,22 @@ fn daemon_survives_unwritable_metrics_path() {
         .spawn()
         .expect("spawn daemon");
 
-    // Let it run several sweeps — with the old `?` propagation it would
-    // have died with exit 1 on the very first sweep's metrics write.
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // Wait until several sweeps have actually been audited before signaling
+    // stop — with the old `?` propagation the daemon would have died with
+    // exit 1 on the very first sweep's metrics write. A fixed sleep races
+    // process scheduling on a loaded host: the stop flag can otherwise be
+    // written before the second sweep has run. Bound the wait so such a
+    // regression still fails the test instead of hanging it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let audit_lines = std::fs::read_to_string(&audit_log)
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        if audit_lines >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     std::fs::write(&stop_flag, "").unwrap();
     let status = child.wait().expect("daemon exits");
 
