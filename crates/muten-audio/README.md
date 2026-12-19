@@ -47,7 +47,8 @@ the machine needs PipeWire/WirePlumber (`wpctl`) or PulseAudio
 
 ## Status
 
-v0.1.0 — 74 unit tests + 6 property tests + 5 CLI contract tests,
+v0.1.0 — 112 unit tests + 6 property tests + 6 CLI contract tests
+(124 total, all passing in the Linux `cargo test` run),
 `clippy -D warnings` clean, MSRV 1.75. The watchdog's full behaviour
 (startup mute, re-mute after a raise, grant honoured, expiry re-mute,
 corrupt-grant fail-closed) is covered against a fake backend; the

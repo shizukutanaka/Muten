@@ -961,6 +961,19 @@ mod tests {
     }
 
     #[test]
+    fn trailing_dot_fqdn_still_matches_host_rule() {
+        let rs = Ruleset::from_lines(&["host: evil.example"]);
+        assert!(rs.match_host("http://evil.example./x").is_some());
+        assert!(rs.match_host("http://ads.evil.example./x").is_some());
+        assert!(rs.match_host("http://evil.example\u{3002}/x").is_some());
+        assert!(rs.match_host("http://evil\u{3002}example/x").is_some());
+        assert!(rs.match_host("http://evil.example\u{FF61}/x").is_some());
+        assert!(rs.match_host("http://evil\u{FF61}example/x").is_some());
+        let rs = Ruleset::from_lines(&["host: evil.example."]);
+        assert!(rs.match_host("http://evil.example/x").is_some());
+    }
+
+    #[test]
     fn typosquat_digit_host_still_matches() {
         // Block rule is the real brand; a digit-typosquat URL must still
         // hit it (micros0ft → microsoft).

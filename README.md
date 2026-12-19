@@ -161,8 +161,8 @@ contract tests (124 total, all passing in the Linux `cargo test` run),
 watchdog behaviour is tested against a fake backend; the Windows
 helper and a real-machine run are pending verification.
 
-`muten-overlay` v0.6.0 — 1348 unit tests + 484 integration tests
-across 11 suites + 3 doc tests (1835 total, all passing in the Linux
+`muten-overlay` v0.6.0 — 1353 unit tests + 484 integration tests
+across 11 suites + 3 doc tests (1840 total, all passing in the Linux
 `cargo test` run; 27 of the integration tests are `cli_contract`),
 `clippy -D warnings` clean, MSRV 1.75.0.
 A ready-to-install CI workflow (format/lint/test, an MSRV build, and a

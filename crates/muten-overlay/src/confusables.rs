@@ -633,6 +633,7 @@ pub fn fold_host_confusables(s: &str) -> String {
     s.chars()
         .map(fold_char)
         .map(|c| match c {
+            '\u{3002}' | '\u{FF61}' => '.',
             '0' => 'o',
             '1' => 'l',
             '5' => 's',
@@ -683,7 +684,11 @@ pub fn normalize_host_for_match(s: &str) -> String {
     let s = expand_ligatures(s);
     let s = strip_invisibles(&s);
     let s = strip_combining_marks(&s);
-    fold_host_confusables(&s).to_ascii_lowercase()
+    let mut out = fold_host_confusables(&s).to_ascii_lowercase();
+    if out.ends_with('.') {
+        out.pop();
+    }
+    out
 }
 
 /// True if `c` is a zero-width, formatting, BiDi-control, C0 control, or
