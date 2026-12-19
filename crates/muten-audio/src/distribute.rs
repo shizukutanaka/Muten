@@ -34,7 +34,7 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-use crate::policy::Policy;
+use crate::policy::{ensure_policy_size, read_policy_bytes, Policy};
 use crate::process::{output_capped, stderr_text, stdout_exceeded_message};
 use crate::{Error, Result};
 
@@ -56,11 +56,18 @@ pub struct FileFetcher {
 
 impl PolicyFetcher for FileFetcher {
     fn fetch(&self) -> Result<Vec<u8>> {
-        std::fs::read(&self.path).map_err(|e| {
+        let file = std::fs::File::open(&self.path).map_err(|e| {
             Error::Backend(format!(
                 "failed to read policy source {}: {e}",
                 self.path.display()
             ))
+        })?;
+        read_policy_bytes(file).map_err(|e| match e {
+            Error::Io(io) => Error::Backend(format!(
+                "failed to read policy source {}: {io}",
+                self.path.display()
+            )),
+            other => other,
         })
     }
 
@@ -126,8 +133,15 @@ impl PolicyFetcher for HelperFetcher {
                     stderr_text(&out.stderr, out.stderr_exceeded)
                 )));
             }
-            std::fs::read(&tmp)
-                .map_err(|e| Error::Backend(format!("policy fetch helper produced no file: {e}")))
+            let file = std::fs::File::open(&tmp).map_err(|e| {
+                Error::Backend(format!("policy fetch helper produced no file: {e}"))
+            })?;
+            read_policy_bytes(file).map_err(|e| match e {
+                Error::Io(io) => {
+                    Error::Backend(format!("failed to read policy fetch helper output: {io}"))
+                }
+                other => other,
+            })
         })();
         let _ = std::fs::remove_file(&tmp);
         result
@@ -187,16 +201,21 @@ pub enum RefreshOutcome {
 
 /// One refresh attempt against `target` (the local `policy.json`).
 ///
-/// The fetched bytes must parse as a policy (unknown fields rejected,
-/// exactly as for a hand-placed file) and pass [`Policy::validate`];
+/// The fetched bytes must be within [`crate::policy::MAX_POLICY_BYTES`],
+/// parse as a policy (unknown fields rejected, exactly as for a
+/// hand-placed file) and pass [`Policy::validate`];
 /// only then is the target replaced — atomically, via a sibling temp
 /// file and rename. On any failure the target is left untouched.
 pub fn refresh_policy(fetcher: &dyn PolicyFetcher, target: &Path) -> Result<RefreshOutcome> {
     let bytes = fetcher.fetch()?;
+    ensure_policy_size(bytes.len() as u64)?;
     let policy: Policy = serde_json::from_slice(&bytes)?;
     policy.validate()?;
     let sha256 = policy_sha256(&bytes);
-    if let Ok(current) = std::fs::read(target) {
+    let current = std::fs::File::open(target)
+        .ok()
+        .and_then(|file| read_policy_bytes(file).ok());
+    if let Some(current) = current {
         if policy_sha256(&current) == sha256 {
             return Ok(RefreshOutcome::Unchanged);
         }
@@ -253,6 +272,12 @@ mod tests {
         let mut p = Policy::starter();
         p.enforce = enforce;
         p.to_json().unwrap().into_bytes()
+    }
+
+    fn oversized_policy_bytes() -> Vec<u8> {
+        let mut bytes = policy_bytes(false);
+        bytes.resize(crate::policy::MAX_POLICY_BYTES as usize + 1, b' ');
+        bytes
     }
 
     #[test]
@@ -330,6 +355,63 @@ mod tests {
         let err = refresh_policy(&fetcher, &target).unwrap_err();
         assert!(matches!(err, Error::Policy(_)), "error: {err}");
         assert_eq!(std::fs::read(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn over_cap_fetched_policy_is_rejected_and_keeps_target_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("policy.json");
+        let original = policy_bytes(true);
+        std::fs::write(&target, &original).unwrap();
+
+        let fetcher = FakeFetcher::new(vec![Ok(oversized_policy_bytes())]);
+        let err = refresh_policy(&fetcher, &target).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Policy(crate::policy::PolicyError::TooLarge { .. })
+            ),
+            "error: {err}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn file_fetcher_rejects_over_cap_input_with_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("policy.json");
+        std::fs::write(&share, oversized_policy_bytes()).unwrap();
+        let fetcher = FileFetcher { path: share };
+
+        let err = fetcher.fetch().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Policy(crate::policy::PolicyError::TooLarge { .. })
+            ),
+            "error: {err}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("too large"), "error must state why: {text}");
+        assert!(
+            text.contains(&crate::policy::MAX_POLICY_BYTES.to_string()),
+            "error must name the byte limit: {text}"
+        );
+    }
+
+    #[test]
+    fn over_cap_current_target_is_replaced_by_a_valid_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("policy.json");
+        std::fs::write(&target, oversized_policy_bytes()).unwrap();
+
+        let bytes = policy_bytes(false);
+        let fetcher = FakeFetcher::new(vec![Ok(bytes.clone())]);
+        assert!(matches!(
+            refresh_policy(&fetcher, &target).unwrap(),
+            RefreshOutcome::Applied { .. }
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
     }
 
     #[test]
@@ -415,6 +497,35 @@ exit 0
         assert_eq!(
             fetcher.fetch().unwrap(),
             br#"{"version":1,"enforce":false}"#.to_vec()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_fetcher_rejects_over_cap_output_file() {
+        let _guard = crate::process::test_support::SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let size = crate::policy::MAX_POLICY_BYTES + 1;
+        let helper = crate::process::test_support::shell_script(
+            dir.path(),
+            "oversized-fetcher.sh",
+            &format!("#!/bin/sh\nhead -c {size} /dev/zero > \"$7\"\nexit 0\n"),
+        );
+        let fetcher = HelperFetcher {
+            powershell: helper,
+            script: "policy-fetch.ps1".into(),
+            url: "https://example.com/policy.json".into(),
+        };
+
+        let err = fetcher.fetch().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Policy(crate::policy::PolicyError::TooLarge { .. })
+            ),
+            "error: {err}"
         );
     }
 

@@ -9,10 +9,38 @@
 //! hand-edited policy fails loudly at load time instead of silently
 //! weakening enforcement.
 
+use std::io::Read;
+
 use serde::{Deserialize, Serialize};
 
 use crate::pin::PinRecord;
 use crate::time::LocalTime;
+
+/// The largest policy input accepted anywhere in the agent: 16 MiB.
+/// Legitimate policies are small JSON documents; this bound matches the
+/// helper-output cap and stops a corrupt or hostile distribution input
+/// from being expanded into memory without limit.
+pub const MAX_POLICY_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn ensure_policy_size(size: u64) -> Result<(), PolicyError> {
+    if size > MAX_POLICY_BYTES {
+        return Err(PolicyError::TooLarge {
+            size,
+            max: MAX_POLICY_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Read a policy input while enforcing [`MAX_POLICY_BYTES`]. At most one
+/// byte past the cap is read: excess input is rejected as a whole, never
+/// truncated into a partial policy.
+pub(crate) fn read_policy_bytes<R: Read>(reader: R) -> Result<Vec<u8>, crate::Error> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_POLICY_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure_policy_size(bytes.len() as u64)?;
+    Ok(bytes)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -153,6 +181,8 @@ pub enum PolicyError {
     BadOffset(i32),
     #[error("max_unmute_minutes must be at least 1 when allow_unmute is true")]
     BadMaxUnmute,
+    #[error("policy input is too large: at least {size} bytes, over the {max}-byte limit")]
+    TooLarge { size: u64, max: u64 },
 }
 
 impl Policy {
@@ -210,10 +240,12 @@ impl Policy {
         self.schedule.iter().any(|w| w.contains(t))
     }
 
-    /// Load and validate a policy from disk.
+    /// Load and validate a policy from disk, refusing inputs over
+    /// [`MAX_POLICY_BYTES`] before parsing.
     pub fn load(path: &std::path::Path) -> Result<Policy, crate::Error> {
-        let text = std::fs::read_to_string(path)?;
-        let policy: Policy = serde_json::from_str(&text)?;
+        let file = std::fs::File::open(path)?;
+        let bytes = read_policy_bytes(file)?;
+        let policy: Policy = serde_json::from_slice(&bytes)?;
         policy.validate()?;
         Ok(policy)
     }
@@ -247,6 +279,13 @@ mod tests {
             start: "08:00".into(),
             end: "19:00".into(),
         }
+    }
+
+    fn padded_policy_bytes(total_len: usize) -> Vec<u8> {
+        let mut bytes = br#"{"version":1,"enforce":false}"#.to_vec();
+        assert!(total_len >= bytes.len());
+        bytes.resize(total_len, b' ');
+        bytes
     }
 
     #[test]
@@ -338,6 +377,32 @@ mod tests {
     fn unknown_fields_are_rejected() {
         let text = r#"{"version":1,"enforce":true,"surprise":true}"#;
         assert!(serde_json::from_str::<Policy>(text).is_err());
+    }
+
+    #[test]
+    fn load_rejects_policy_over_size_cap_with_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        std::fs::write(&path, padded_policy_bytes(MAX_POLICY_BYTES as usize + 1)).unwrap();
+
+        let err = Policy::load(&path).unwrap_err();
+        match err {
+            crate::Error::Policy(PolicyError::TooLarge { size, max }) => {
+                assert_eq!(size, MAX_POLICY_BYTES + 1);
+                assert_eq!(max, MAX_POLICY_BYTES);
+            }
+            other => panic!("expected a policy size error, got {other}"),
+        }
+    }
+
+    #[test]
+    fn load_accepts_policy_at_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        std::fs::write(&path, padded_policy_bytes(MAX_POLICY_BYTES as usize)).unwrap();
+
+        let policy = Policy::load(&path).unwrap();
+        assert!(!policy.enforce);
     }
 
     #[test]
