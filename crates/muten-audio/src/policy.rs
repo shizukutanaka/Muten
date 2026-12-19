@@ -35,7 +35,7 @@ pub(crate) fn ensure_policy_size(size: u64) -> Result<(), PolicyError> {
 /// Read a policy input while enforcing [`MAX_POLICY_BYTES`]. At most one
 /// byte past the cap is read: excess input is rejected as a whole, never
 /// truncated into a partial policy.
-pub(crate) fn read_policy_bytes<R: Read>(reader: R) -> Result<Vec<u8>, crate::Error> {
+pub fn read_policy_bytes<R: Read>(reader: R) -> Result<Vec<u8>, crate::Error> {
     let mut bytes = Vec::new();
     reader.take(MAX_POLICY_BYTES + 1).read_to_end(&mut bytes)?;
     ensure_policy_size(bytes.len() as u64)?;

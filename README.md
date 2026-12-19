@@ -155,8 +155,8 @@ produces these.
 
 ## Status
 
-`muten-audio` v0.1.0 — 118 unit tests + 6 property tests + 6 CLI
-contract tests (130 total, all passing in the Linux `cargo test` run),
+`muten-audio` v0.1.0 — 118 unit tests + 6 property tests + 7 CLI
+contract tests (131 total, all passing in the Linux `cargo test` run),
 `clippy -D warnings` clean, MSRV 1.75.0. The full
 watchdog behaviour is tested against a fake backend; the Windows
 helper and a real-machine run are pending verification.

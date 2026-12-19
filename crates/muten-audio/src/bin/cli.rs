@@ -17,7 +17,7 @@ use muten_audio::fleet::{
 };
 use muten_audio::grant::Grant;
 use muten_audio::pin::{generate_salt, PinRecord};
-use muten_audio::policy::Policy;
+use muten_audio::policy::{read_policy_bytes, Policy};
 use muten_audio::time::now_unix;
 use muten_audio::{AudioBackend, HelperBackend, LinuxBackend, Watch, WatchPaths};
 
@@ -389,7 +389,9 @@ fn cmd_fleet_status(
     }
     let expected: Option<String> = match (master, expect_sha256) {
         (Some(path), None) => {
-            let bytes = std::fs::read(&path)
+            let file = std::fs::File::open(&path)
+                .map_err(|e| format!("failed to read master policy {}: {e}", path.display()))?;
+            let bytes = read_policy_bytes(file)
                 .map_err(|e| format!("failed to read master policy {}: {e}", path.display()))?;
             Some(policy_sha256(&bytes))
         }

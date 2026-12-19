@@ -217,6 +217,41 @@ fn fetch_policy_applies_validates_and_reports() {
 }
 
 #[test]
+fn fleet_status_rejects_over_cap_master_with_reason() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_muten-audio"));
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let master = dir.join("policy.json");
+    let mut bytes = br#"{"version":1,"enforce":false}"#.to_vec();
+    bytes.resize(muten_audio::policy::MAX_POLICY_BYTES as usize + 1, b' ');
+    std::fs::write(&master, bytes).unwrap();
+
+    let r = run(
+        bin,
+        dir,
+        &[
+            "fleet-status",
+            "--master",
+            master.to_str().unwrap(),
+            dir.join("missing.log").to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(!r.status.success());
+    assert!(
+        r.stderr.contains("policy input is too large"),
+        "stderr must state why: {}",
+        r.stderr
+    );
+    assert!(
+        r.stderr
+            .contains(&muten_audio::policy::MAX_POLICY_BYTES.to_string()),
+        "stderr must name the byte limit: {}",
+        r.stderr
+    );
+}
+
+#[test]
 fn fleet_status_aggregates_collected_logs() {
     let bin = Path::new(env!("CARGO_BIN_EXE_muten-audio"));
     let dir = tempfile::tempdir().unwrap();
