@@ -23,11 +23,12 @@
 use clap::{Parser, Subcommand};
 use muten_overlay::confusables::sanitize_for_display;
 use muten_overlay::controller::{OverlayController, SubprocessController};
-use muten_overlay::sink::merkle_root_of_log;
+use muten_overlay::sink::{merkle_root_of_log, MAX_AUDIT_LOG_BYTES};
 use muten_overlay::{
     all_signals, classify, enforce, verify_chain, AuditEvent, AuditSink, ChainedFileSink, Decision,
     EnumeratedWindow, MemorySink, Monitor, NullController, OverlayWindow, Ruleset, RunConfig,
 };
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -86,6 +87,85 @@ fn paint(text: &str, code: &str, on: bool) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// Largest single window/rules JSON document the CLI will buffer: 16 MiB.
+/// This matches the helper-output capture bound: real window snapshots are
+/// hundreds of bytes, while classification input is operator/helper-controlled
+/// and must not scale memory use without limit.
+const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn cap_mib(cap: u64) -> String {
+    format!("{} MiB", cap / (1024 * 1024))
+}
+
+/// Read one bounded UTF-8 input document. `reader.take(cap + 1)` is the
+/// important part: an over-cap input is rejected after at most cap+1 bytes
+/// instead of being expanded into process memory first.
+fn read_capped_utf8<R: std::io::Read>(reader: R, cap: u64, what: &str) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    let mut limited = reader.take(cap + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading {what}: {e}"))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!("{what} exceeds the {} input cap", cap_mib(cap)));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("reading {what}: invalid UTF-8: {e}"))
+}
+
+fn read_capped_file(path: &std::path::Path, cap: u64, what: &str) -> Result<String, String> {
+    if let Ok(metadata) = std::fs::metadata(path) {
+        if metadata.len() > cap {
+            return Err(format!(
+                "{what} is {} bytes, which exceeds the {} input cap",
+                metadata.len(),
+                cap_mib(cap)
+            ));
+        }
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    read_capped_utf8(file, cap, what)
+}
+
+fn read_capped_stdin(cap: u64, what: &str) -> Result<String, String> {
+    read_capped_utf8(std::io::stdin(), cap, what)
+}
+
+/// Read one line from a stream without letting that line grow past `cap`.
+/// `BufRead::lines()` is unsuitable here because it accumulates a newline-free
+/// input without any bound; `fill_buf`/`consume` copies only the bytes that
+/// still fit under the cap, so the input itself stays streaming.
+fn read_capped_line<R: std::io::BufRead>(
+    reader: &mut R,
+    cap: u64,
+    what: &str,
+) -> Result<Option<String>, String> {
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("reading {what}: {e}"))?;
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = available.iter().position(|b| *b == b'\n');
+        let take = newline.map_or(available.len(), |i| i + 1);
+        if bytes.len() + take > cap as usize {
+            return Err(format!("{what} exceeds the {} input cap", cap_mib(cap)));
+        }
+        bytes.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| format!("reading {what}: invalid UTF-8: {e}"))
 }
 
 #[derive(Parser)]
@@ -364,8 +444,7 @@ fn load_rules(path: Option<&std::path::Path>) -> Result<Ruleset, String> {
     match path {
         None => Ok(Ruleset::default()),
         Some(p) => {
-            let text = std::fs::read_to_string(p)
-                .map_err(|e| format!("reading rules {}: {e}", p.display()))?;
+            let text = read_capped_file(p, MAX_INPUT_BYTES, "rules input")?;
             Ok(Ruleset::parse(&text))
         }
     }
@@ -377,14 +456,13 @@ fn cmd_classify(
     json: bool,
 ) -> Result<ExitCode, String> {
     let input = if window == "-" {
-        use std::io::Read;
-        let mut s = String::new();
-        std::io::stdin()
-            .read_to_string(&mut s)
-            .map_err(|e| format!("reading stdin: {e}"))?;
-        s
+        read_capped_stdin(MAX_INPUT_BYTES, "window JSON input")?
     } else {
-        std::fs::read_to_string(window).map_err(|e| format!("reading {window}: {e}"))?
+        read_capped_file(
+            std::path::Path::new(window),
+            MAX_INPUT_BYTES,
+            "window JSON input",
+        )?
     };
     let w: OverlayWindow =
         serde_json::from_str(&input).map_err(|e| format!("parsing window JSON: {e}"))?;
@@ -613,7 +691,7 @@ fn cmd_classify_stream(window: &str, rules: Option<&std::path::Path>) -> Result<
 
     let rs = load_rules(rules)?;
 
-    let reader: Box<dyn BufRead> = if window == "-" {
+    let mut reader: Box<dyn BufRead> = if window == "-" {
         Box::new(BufReader::new(std::io::stdin()))
     } else {
         let f = std::fs::File::open(window).map_err(|e| format!("opening {window}: {e}"))?;
@@ -621,9 +699,14 @@ fn cmd_classify_stream(window: &str, rules: Option<&std::path::Path>) -> Result<
     };
 
     let mut worst_code: u8 = 0;
-    for (lineno, line) in reader.lines().enumerate() {
-        let line = line.map_err(|e| format!("line {lineno}: read error: {e}"))?;
-        let line = line.trim();
+    let mut lineno = 0usize;
+    loop {
+        lineno += 1;
+        let what = format!("stream input line {lineno}");
+        let Some(raw) = read_capped_line(&mut reader, MAX_INPUT_BYTES, &what)? else {
+            break;
+        };
+        let line = raw.trim();
         if line.is_empty() {
             continue;
         }
@@ -769,8 +852,7 @@ fn cmd_rules(file: &std::path::Path) -> Result<ExitCode, String> {
     use muten_overlay::rules::CompositeCondition;
     use muten_overlay::BLOCK_THRESHOLD;
 
-    let text =
-        std::fs::read_to_string(file).map_err(|e| format!("reading {}: {e}", file.display()))?;
+    let text = read_capped_file(file, MAX_INPUT_BYTES, "rules input")?;
     let rs = Ruleset::parse(&text);
     println!("blocklist: {}", file.display());
     println!("  hosts:       {}", rs.host_count());
@@ -813,8 +895,7 @@ fn cmd_rules(file: &std::path::Path) -> Result<ExitCode, String> {
 }
 
 fn cmd_verify(log: &std::path::Path, json: bool) -> Result<ExitCode, String> {
-    let text =
-        std::fs::read_to_string(log).map_err(|e| format!("reading {}: {e}", log.display()))?;
+    let text = read_capped_file(log, MAX_AUDIT_LOG_BYTES, "audit-log input")?;
     match verify_chain(&text) {
         Ok((count, head)) => {
             if json {
@@ -944,14 +1025,13 @@ fn cmd_scareware(
 /// `monitor`.
 fn parse_windows(windows: &str) -> Result<Vec<EnumeratedWindow>, String> {
     let json = if windows == "-" {
-        use std::io::Read;
-        let mut s = String::new();
-        std::io::stdin()
-            .read_to_string(&mut s)
-            .map_err(|e| format!("reading stdin: {e}"))?;
-        s
+        read_capped_stdin(MAX_INPUT_BYTES, "window-list JSON input")?
     } else {
-        std::fs::read_to_string(windows).map_err(|e| format!("reading {windows}: {e}"))?
+        read_capped_file(
+            std::path::Path::new(windows),
+            MAX_INPUT_BYTES,
+            "window-list JSON input",
+        )?
     };
 
     let arr: Vec<serde_json::Value> = serde_json::from_str(&json)
@@ -1202,7 +1282,7 @@ fn cmd_monitor(
         // calls emit() at all, so the file may genuinely not exist yet —
         // that's an empty, trivially-valid chain, not an error.
         let text = if path.exists() {
-            std::fs::read_to_string(path).map_err(|e| format!("reading log: {e}"))?
+            read_capped_file(path, MAX_AUDIT_LOG_BYTES, "audit-log input")?
         } else {
             String::new()
         };
@@ -1365,6 +1445,7 @@ struct CountingSink<'a> {
     blocks: std::cell::Cell<u64>,
     suspicious: std::cell::Cell<u64>,
     scareware: std::cell::Cell<u64>,
+    dismiss_failures: std::cell::Cell<u64>,
 }
 
 impl<'a> CountingSink<'a> {
@@ -1374,6 +1455,7 @@ impl<'a> CountingSink<'a> {
             blocks: std::cell::Cell::new(0),
             suspicious: std::cell::Cell::new(0),
             scareware: std::cell::Cell::new(0),
+            dismiss_failures: std::cell::Cell::new(0),
         }
     }
 }
@@ -1381,7 +1463,12 @@ impl<'a> CountingSink<'a> {
 impl AuditSink for CountingSink<'_> {
     fn emit(&self, ev: &AuditEvent) {
         match ev.kind {
-            "overlay_blocked" => self.blocks.set(self.blocks.get() + 1),
+            "overlay_blocked" => {
+                self.blocks.set(self.blocks.get() + 1);
+                if ev.detail.get("dismiss_error").is_some() {
+                    self.dismiss_failures.set(self.dismiss_failures.get() + 1);
+                }
+            }
             "overlay_suspicious" => self.suspicious.set(self.suspicious.get() + 1),
             "scareware_detected" => self.scareware.set(self.scareware.get() + 1),
             _ => {}
@@ -1480,6 +1567,13 @@ fn cmd_daemon(
     // detect an edit (one stat call) without re-parsing on every sweep.
     let mut rules_mtime = rules.and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
     let mut rules_reload_failing = false;
+    // Same once-per-streak warning discipline for dismiss failures: a
+    // broken helper must be visible immediately, but a 1s protection loop
+    // must not turn that visibility into stderr spam. "Recovered" means a
+    // later sweep had at least one Block-window dismiss attempt and none
+    // of those attempts returned Err; a quiet sweep with no Block windows
+    // proves nothing either way and does not reset the streak.
+    let mut dismiss_failures_failing = false;
     loop {
         if should_stop() {
             break;
@@ -1492,7 +1586,7 @@ fn cmd_daemon(
         if let Some(rules_path) = rules {
             if let Ok(mtime) = std::fs::metadata(rules_path).and_then(|m| m.modified()) {
                 if Some(mtime) != rules_mtime {
-                    match std::fs::read_to_string(rules_path) {
+                    match read_capped_file(rules_path, MAX_INPUT_BYTES, "rules input") {
                         Ok(text) => {
                             let new_rules = Ruleset::parse(&text);
                             let count = new_rules.host_count()
@@ -1531,9 +1625,24 @@ fn cmd_daemon(
                 }
             }
         }
+        let blocks_before = counting_sink.blocks.get();
+        let dismiss_failures_before = counting_sink.dismiss_failures.get();
         let outcome = mon.sweep(&ctrl, &counting_sink, now_ms(), no_proc);
         total_dismissed += u64::from(outcome.dismissed);
         sweeps += 1;
+        let new_dismiss_attempts = counting_sink.blocks.get() > blocks_before;
+        let new_dismiss_failures = counting_sink.dismiss_failures.get() > dismiss_failures_before;
+        if new_dismiss_failures {
+            if !dismiss_failures_failing {
+                eprintln!(
+                    "muten-overlay daemon: window dismissal is failing (protection degraded; continuing, details in audit-log dismiss_error)"
+                );
+                dismiss_failures_failing = true;
+            }
+        } else if new_dismiss_attempts && dismiss_failures_failing {
+            eprintln!("muten-overlay daemon: window dismissal recovered");
+            dismiss_failures_failing = false;
+        }
         // Rewritten every sweep, not once at shutdown: a daemon meant to
         // run for weeks needs node_exporter's textfile collector to see
         // live counters the whole time it's healthy, not a file that
@@ -1600,8 +1709,7 @@ fn cmd_daemon(
     // yet. Treat that the same as an empty chain (0 events, GENESIS head)
     // rather than failing the whole graceful shutdown over it.
     let text = if audit_log.exists() {
-        std::fs::read_to_string(audit_log)
-            .map_err(|e| format!("reading log {}: {e}", audit_log.display()))?
+        read_capped_file(audit_log, MAX_AUDIT_LOG_BYTES, "audit-log input")?
     } else {
         String::new()
     };
@@ -1625,7 +1733,7 @@ fn count_audit_kinds(audit_log: Option<&std::path::Path>) -> Result<(u64, u64, u
     if !path.exists() {
         return Ok((0, 0, 0));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("reading log: {e}"))?;
+    let text = read_capped_file(path, MAX_AUDIT_LOG_BYTES, "audit-log input")?;
     let (mut blocks, mut suspicious, mut scareware) = (0u64, 0u64, 0u64);
     for line in text.lines() {
         if line.trim().is_empty() {

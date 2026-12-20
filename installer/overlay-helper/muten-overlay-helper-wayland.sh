@@ -125,7 +125,10 @@ emit_window() {
 }
 
 enumerate() {
-    tool=$(pick_tool) || { printf '[]\n'; return 0; }
+    tool=$(pick_tool) || {
+        echo "enumerate: no working Wayland toplevel enumeration tool" 1>&2
+        exit 1
+    }
 
     NOW_MS=$(now_ms)
     NEW_STATE="${STATE_FILE}.$$"
@@ -136,10 +139,24 @@ enumerate() {
     if [ "$tool" = "lswt" ]; then
         # lswt -j emits JSON lines/array; fall back to plain parse.
         # Plain `lswt` prints blocks; the "title:" / "app-id:" lines are
-        # what we need. We key the id on app-id + title.
+        # what we need. We key the id on app-id + title. Check the listing
+        # command itself before parsing: in a pipeline its failure would be
+        # masked by the trailing reader and falsely emitted as an empty list.
+        if ! listing_file=$(mktemp "${TMPDIR:-${XDG_RUNTIME_DIR:-/tmp}}/muten-overlay-lswt.XXXXXX"); then
+            echo "enumerate: could not create a secure temporary window-list file" 1>&2
+            exit 1
+        fi
+        listing_err="${listing_file}.err"
+        if ! lswt >"$listing_file" 2>"$listing_err"; then
+            err_detail=$(cat "$listing_err" 2>/dev/null || true)
+            rm -f "$listing_file" "$listing_err" 2>/dev/null || true
+            echo "enumerate: window enumeration failed: $err_detail" 1>&2
+            exit 1
+        fi
+        rm -f "$listing_err" 2>/dev/null || true
         appid=""
         title=""
-        lswt 2>/dev/null | while IFS= read -r line; do
+        while IFS= read -r line; do
             case "$line" in
                 "title: "*)  title=${line#title: } ;;
                 "app-id: "*) appid=${line#app-id: } ;;
@@ -151,17 +168,32 @@ enumerate() {
                     fi
                     ;;
             esac
-        done
+        done < "$listing_file"
+        rm -f "$listing_file" 2>/dev/null || true
         # flush last block if no trailing blank line
     else
-        # wlrctl toplevel list → lines like "app_id: Title"
-        wlrctl toplevel list 2>/dev/null | while IFS= read -r line; do
+        # wlrctl toplevel list → lines like "app_id: Title". As with lswt,
+        # check the query before parsing rather than masking it in a pipe.
+        if ! listing_file=$(mktemp "${TMPDIR:-${XDG_RUNTIME_DIR:-/tmp}}/muten-overlay-wlrctl.XXXXXX"); then
+            echo "enumerate: could not create a secure temporary window-list file" 1>&2
+            exit 1
+        fi
+        listing_err="${listing_file}.err"
+        if ! wlrctl toplevel list >"$listing_file" 2>"$listing_err"; then
+            err_detail=$(cat "$listing_err" 2>/dev/null || true)
+            rm -f "$listing_file" "$listing_err" 2>/dev/null || true
+            echo "enumerate: window enumeration failed: $err_detail" 1>&2
+            exit 1
+        fi
+        rm -f "$listing_err" 2>/dev/null || true
+        while IFS= read -r line; do
             appid=${line%%:*}
             title=${line#*: }
             [ -z "$line" ] && continue
             if [ "$first" -eq 1 ]; then first=0; else printf ','; fi
             emit_window "${appid}::${title}" "$title" "$appid"
-        done
+        done < "$listing_file"
+        rm -f "$listing_file" 2>/dev/null || true
     fi
     printf ']\n'
 

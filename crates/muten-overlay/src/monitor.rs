@@ -310,21 +310,28 @@ impl Monitor {
             match verdict.decision {
                 Decision::Block => {
                     detection_count += 1;
-                    let dismissed = controller.dismiss(&ew.id).unwrap_or(false);
+                    let (dismissed, dismiss_error) = match controller.dismiss(&ew.id) {
+                        Ok(acted) => (acted, None),
+                        Err(e) => (false, Some(e.to_string())),
+                    };
                     if dismissed {
                         dismissed_count += 1;
+                    }
+                    let mut detail = serde_json::json!({
+                        "score": verdict.score,
+                        "signals": verdict.signals,
+                        "categories": categories,
+                        "matched_rule": verdict.matched_rule,
+                        "dismissed": dismissed,
+                    });
+                    if let Some(error) = dismiss_error {
+                        detail["dismiss_error"] = serde_json::Value::String(error);
                     }
                     sink.emit(&AuditEvent {
                         timestamp_ms: now_ms,
                         kind: "overlay_blocked",
                         window_id: ew.id.clone(),
-                        detail: serde_json::json!({
-                            "score": verdict.score,
-                            "signals": verdict.signals,
-                            "categories": categories,
-                            "matched_rule": verdict.matched_rule,
-                            "dismissed": dismissed,
-                        }),
+                        detail,
                     });
                 }
                 Decision::Suspicious => {
@@ -516,6 +523,68 @@ mod tests {
         assert_eq!(outcome.detections, 1);
         assert_eq!(sink.count_of("overlay_blocked"), 1);
         assert_eq!(ctrl.dismissed(), vec!["scam".to_string()]);
+    }
+
+    #[test]
+    fn dismiss_error_is_audited_distinctly_from_already_gone() {
+        struct MixedDismiss;
+        impl OverlayController for MixedDismiss {
+            fn name(&self) -> &'static str {
+                "mixed-dismiss"
+            }
+            fn available(&self) -> bool {
+                true
+            }
+            fn enumerate(&self) -> Result<Vec<EnumeratedWindow>, crate::ControllerError> {
+                Ok(vec![
+                    EnumeratedWindow {
+                        process: None,
+                        id: "gone".into(),
+                        window: scam(),
+                    },
+                    EnumeratedWindow {
+                        process: None,
+                        id: "broken".into(),
+                        window: scam(),
+                    },
+                ])
+            }
+            fn dismiss(&self, id: &crate::WindowId) -> Result<bool, crate::ControllerError> {
+                if id.as_str() == "gone" {
+                    Ok(false)
+                } else {
+                    Err(crate::ControllerError::Dismiss("wmctrl refused".into()))
+                }
+            }
+        }
+
+        let rules = Ruleset::from_lines(&["host: win-prize-now.example"]);
+        let sink = MemorySink::new();
+        let mut mon = Monitor::new(rules);
+        let outcome = mon.sweep(&MixedDismiss, &sink, 1_000, no_proc);
+        assert_eq!(outcome.dismissed, 0, "neither dismiss actually acted");
+        assert_eq!(outcome.detections, 2);
+
+        let events = sink.events();
+        let gone = events
+            .iter()
+            .find(|e| e.kind == "overlay_blocked" && e.window_id == "gone")
+            .expect("already-gone window is audited");
+        assert_eq!(gone.detail["dismissed"], false);
+        assert!(
+            gone.detail.get("dismiss_error").is_none(),
+            "Ok(false) means the window closed itself; it must not carry an error: {}",
+            gone.detail
+        );
+        let broken = events
+            .iter()
+            .find(|e| e.kind == "overlay_blocked" && e.window_id == "broken")
+            .expect("failed-dismiss window is audited");
+        assert_eq!(broken.detail["dismissed"], false);
+        assert_eq!(
+            broken.detail["dismiss_error"], "dismiss failed: wmctrl refused",
+            "Err must remain distinguishable from Ok(false) in the audit detail"
+        );
     }
 
     #[test]
