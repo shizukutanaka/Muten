@@ -137,6 +137,67 @@ fn full_admin_flow() {
 }
 
 #[test]
+fn status_does_not_misreport_an_existing_undecodable_audit_log_as_absent() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_muten-audio"));
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (policy, grant, log) = paths(dir);
+    std::fs::write(
+        &policy,
+        r#"{"version":1,"enforce":true,"allow_unmute":true,"max_unmute_minutes":30}"#,
+    )
+    .unwrap();
+    std::fs::write(&log, [0xff, 0xfe, b'\n']).unwrap();
+
+    let r = run(
+        bin,
+        dir,
+        &[
+            "status",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--grant",
+            grant.to_str().unwrap(),
+            "--log",
+            log.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(r.status.success(), "status failed: {}", r.stderr);
+    assert!(
+        !r.stdout.contains("not created yet"),
+        "an existing but undecodable log must not be reported as absent: {}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("CHAIN BROKEN") || r.stdout.contains("unreadable"),
+        "status must surface the real audit-log problem: {}",
+        r.stdout
+    );
+}
+
+#[test]
+fn verify_log_rejects_an_over_cap_single_line_before_parsing_it() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_muten-audio"));
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+    std::fs::write(&log, "x".repeat(64 * 1024 * 1024 + 1)).unwrap();
+
+    let r = run(
+        bin,
+        dir.path(),
+        &["verify-log", "--log", log.to_str().unwrap()],
+        "",
+    );
+    assert!(!r.status.success(), "over-cap audit input must fail");
+    assert!(
+        r.stderr.contains("exceeds the 64 MiB audit-line cap"),
+        "stderr must name the audit-line cap, not a serde detail: {}",
+        r.stderr
+    );
+}
+
+#[test]
 fn fetch_policy_applies_validates_and_reports() {
     let bin = Path::new(env!("CARGO_BIN_EXE_muten-audio"));
     let dir = tempfile::tempdir().unwrap();

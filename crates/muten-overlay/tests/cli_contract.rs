@@ -28,6 +28,29 @@ fn run(args: &[&str], stdin: &str) -> (i32, String) {
     )
 }
 
+/// Run `muten-overlay <args>` with `stdin`, returning exit code, stdout, and stderr.
+fn run_with_stderr(args: &[&str], stdin: &str) -> (i32, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_muten-overlay"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn muten-overlay");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
 const SCAM: &str = r#"{"title":"your computer is infected — call 1-800-555-0100",
   "coverage_percent":100,"topmost":true,"has_close_button":false,
   "blocks_input":true,"origin":"unsolicited","age_ms":200}"#;
@@ -249,6 +272,74 @@ fn triage_text_output_is_priority_first() {
     );
 }
 
+// ── bounded input surfaces ────────────────────────────────────────────────
+
+fn oversized_window_json() -> String {
+    // Valid JSON whose title alone is one byte over the 16 MiB input cap.
+    let title = "a".repeat(16 * 1024 * 1024 + 1);
+    format!(r#"{{"title":"{title}","coverage_percent":10,"has_close_button":true}}"#)
+}
+
+#[test]
+fn classify_rejects_over_cap_window_input_before_parsing() {
+    let (code, _out, err) = run_with_stderr(&["classify", "-"], &oversized_window_json());
+    assert_ne!(code, 0, "over-cap input must fail closed");
+    assert!(
+        err.contains("exceeds the 16 MiB input cap"),
+        "stderr must name the input cap, not a JSON parse detail: {err}"
+    );
+}
+
+#[test]
+fn stream_rejects_an_over_cap_line_before_parsing() {
+    let (code, _out, err) =
+        run_with_stderr(&["classify", "-", "--stream"], &oversized_window_json());
+    assert_ne!(code, 0, "over-cap stream line must fail closed");
+    assert!(
+        err.contains("exceeds the 16 MiB input cap"),
+        "stderr must name the per-line cap: {err}"
+    );
+}
+
+#[test]
+fn enforce_rejects_over_cap_batch_input_before_parsing() {
+    let inner = oversized_window_json();
+    let object = &inner[1..inner.len() - 1];
+    let batch = format!(r#"[{{"id":"w1",{object}}}]"#);
+    let (code, _out, err) = run_with_stderr(&["enforce", "-"], &batch);
+    assert_ne!(code, 0, "over-cap batch input must fail closed");
+    assert!(
+        err.contains("exceeds the 16 MiB input cap"),
+        "stderr must name the input cap: {err}"
+    );
+}
+
+#[test]
+fn rules_command_rejects_over_cap_rules_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rules.txt");
+    std::fs::write(&path, format!("host: {}", "a".repeat(16 * 1024 * 1024 + 1))).unwrap();
+    let (code, _out, err) = run_with_stderr(&["rules", path.to_str().unwrap()], "");
+    assert_ne!(code, 0, "over-cap rules input must fail closed");
+    assert!(
+        err.contains("exceeds the 16 MiB input cap"),
+        "stderr must name the rules cap: {err}"
+    );
+}
+
+#[test]
+fn verify_rejects_over_cap_audit_log_before_hashing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.log");
+    std::fs::write(&path, "x".repeat(64 * 1024 * 1024 + 1)).unwrap();
+    let (code, _out, err) = run_with_stderr(&["verify", path.to_str().unwrap()], "");
+    assert_ne!(code, 0, "over-cap audit input must fail closed");
+    assert!(
+        err.contains("exceeds the 64 MiB input cap"),
+        "stderr must name the audit-log cap: {err}"
+    );
+}
+
 // ── daemon subcommand (real continuous protection loop) ─────────────────────
 //
 // Unlike `enforce`/`monitor` (dry-run, replay a static window list against
@@ -360,6 +451,71 @@ fn daemon_runs_sweeps_and_stops_gracefully_on_stop_flag() {
         metrics_text.contains("muten_dismissals_total")
             && !metrics_text.contains("muten_dismissals_total 0"),
         "the scam window returned by the fake helper should have been dismissed: {metrics_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_audits_and_warns_once_when_dismiss_repeatedly_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join("helper-failing-dismiss.sh");
+    let json = r#"[{"id":"w1","window":{"title":"your computer is infected call microsoft support 1-800-555-0100","coverage_percent":100,"topmost":true,"has_close_button":false,"blocks_input":true,"origin":"unsolicited","age_ms":200}}]"#;
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n\
+         --probe) exit 0 ;;\n\
+         enumerate) echo '{json}' ;;\n\
+         dismiss) echo 'wmctrl refused' >&2; exit 1 ;;\n\
+         *) exit 1 ;;\n\
+         esac\n"
+    );
+    std::fs::write(&helper, script).unwrap();
+    let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&helper, perms).unwrap();
+
+    let audit_log = dir.path().join("audit.log");
+    let stop_flag = dir.path().join("stop");
+    let child = Command::new(env!("CARGO_BIN_EXE_muten-overlay"))
+        .args([
+            "daemon",
+            helper.to_str().unwrap(),
+            "--audit-log",
+            audit_log.to_str().unwrap(),
+            "--interval-ms",
+            "30",
+            "--stop-flag",
+            stop_flag.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    std::fs::write(&stop_flag, "").unwrap();
+    let out = child.wait_with_output().expect("daemon exits");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a broken dismiss path must not kill the protection loop: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let log_text = std::fs::read_to_string(&audit_log).expect("audit log written");
+    assert!(
+        log_text.contains("\"dismiss_error\""),
+        "the audit log must distinguish helper failure from an already-gone window: {log_text}"
+    );
+    assert!(
+        log_text.contains("wmctrl refused"),
+        "the controller's error text must reach the audit log: {log_text}"
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let warnings = stderr.matches("window dismissal is failing").count();
+    assert_eq!(
+        warnings, 1,
+        "a continuous failure streak must warn once, not every sweep: {stderr}"
     );
 }
 

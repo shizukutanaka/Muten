@@ -175,3 +175,85 @@ fn enumerate_reports_blocks_input_from_axdialog_subrole() {
         "a window with a standard (non-dialog) subrole must report blocks_input:false: {ordinary}"
     );
 }
+
+fn run_macos_helper(dir: &std::path::Path) -> std::process::Output {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../installer/overlay-helper/muten-overlay-helper-macos.sh"
+    );
+    let path_with_fakes = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    Command::new("sh")
+        .arg(script)
+        .arg("enumerate")
+        .env("PATH", path_with_fakes)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the real macos helper script")
+}
+
+/// P-13 regression guard: a failed desktop-bounds measurement must not
+/// be replaced by fabricated 1920x1080 dimensions, because that rewrites
+/// every coverage_percent the classifier receives.
+#[test]
+fn enumerate_fails_explicitly_when_desktop_bounds_are_unmeasurable() {
+    let dir = tempfile::tempdir().unwrap();
+    write_executable(
+        dir.path(),
+        "osascript",
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"-e\" ]; then\n\
+         echo 'bounds unavailable' >&2\n\
+         exit 1\n\
+         fi\n\
+         exit 0\n",
+    );
+    let output = run_macos_helper(dir.path());
+    assert!(
+        !output.status.success(),
+        "geometry failure must not fall back to fabricated dimensions: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("desktop bounds"),
+        "stderr must name the failed measurement: {stderr}"
+    );
+}
+
+/// Silent-emptying regression guard: a System Events enumeration failure
+/// (commonly missing Accessibility permission on macOS) is protection
+/// failure, not an empty desktop. The daemon must receive non-zero so it
+/// audits overlay_sweep_error instead of classifying nothing.
+#[test]
+fn enumerate_fails_explicitly_when_system_events_enumeration_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    write_executable(
+        dir.path(),
+        "osascript",
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"-e\" ]; then\n\
+         case \"$2\" in\n\
+         *\"bounds of window of desktop\"*) echo \"0, 0, 1920, 1080\" ;;\n\
+         *) echo \"true\" ;;\n\
+         esac\n\
+         exit 0\n\
+         fi\n\
+         echo 'System Events got an error: assistive access denied' >&2\n\
+         exit 1\n",
+    );
+    let output = run_macos_helper(dir.path());
+    assert!(
+        !output.status.success(),
+        "System Events failure must not be reported as an empty desktop: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("window enumeration failed") || stderr.contains("assistive access denied"),
+        "stderr must surface the real enumeration failure: {stderr}"
+    );
+}

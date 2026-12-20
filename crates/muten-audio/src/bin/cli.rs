@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use muten_audio::audit::{verify_chain, AuditLog, Event, EventKind};
+use muten_audio::audit::{verify_chain_reader, AuditLog, Event, EventKind};
 use muten_audio::distribute::{fetcher_for_source, policy_sha256, refresh_policy, RefreshOutcome};
 use muten_audio::fleet::{
     analyze_log, collect_log_paths, format_unix_utc, machine_label, read_log_text, short_hash,
@@ -283,19 +283,22 @@ fn cmd_status(
         }
         None => println!("Grant: none"),
     }
-    match std::fs::read_to_string(&log_path) {
-        Ok(text) => match verify_chain(&text) {
+    match std::fs::File::open(&log_path) {
+        Ok(file) => match verify_chain_reader(std::io::BufReader::new(file)) {
             Ok(s) => println!("Audit log: {} events, chain OK, head {}", s.events, s.head),
             Err(e) => println!("Audit log: CHAIN BROKEN: {e}"),
         },
-        Err(_) => println!("Audit log: not created yet"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("Audit log: not created yet");
+        }
+        Err(e) => println!("Audit log: unreadable: {e}"),
     }
     Ok(())
 }
 
 fn cmd_verify_log(log_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    let text = std::fs::read_to_string(&log_path)?;
-    let status = verify_chain(&text)?;
+    let file = std::fs::File::open(&log_path)?;
+    let status = verify_chain_reader(std::io::BufReader::new(file))?;
     println!(
         "OK: {} events, chain intact, head {}",
         status.events, status.head

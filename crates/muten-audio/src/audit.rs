@@ -130,6 +130,13 @@ pub struct AuditLog {
     len: u64,
 }
 
+/// Largest single JSONL audit record the chain scanner will buffer: 64 MiB.
+/// This matches the overlay audit-log resource bound. Audit records are
+/// normally hundreds of bytes; the cap prevents one newline-free or hostile
+/// line from scaling scanner memory without limit while still leaving ample
+/// room for verbose helper-error details.
+pub const MAX_AUDIT_LINE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How long `open`/`append` wait for another writer's lock before
 /// giving up: 200 retries at 10ms. The critical section is a scan plus
 /// one write — well under a second for any realistic log — so a lock
@@ -351,6 +358,61 @@ fn validate_stream_line(raw: &[u8], prev: &str) -> Result<Option<String>, Stream
     Ok(Some(line.hash))
 }
 
+struct CappedAuditLine {
+    len: u64,
+    terminated: bool,
+    over_limit: bool,
+}
+
+/// Read one newline-delimited record while copying at most
+/// [`MAX_AUDIT_LINE_BYTES`] of content into `raw`. Unlike `read_until`, this
+/// inspects each buffered chunk before appending it, so a newline-free input
+/// cannot grow `raw` without bound. The rest of an over-limit line is still
+/// consumed (without retaining it) so stream offsets and torn-tail detection
+/// remain accurate.
+fn read_capped_audit_line<R: BufRead>(
+    reader: &mut R,
+    raw: &mut Vec<u8>,
+) -> std::io::Result<Option<CappedAuditLine>> {
+    raw.clear();
+    let mut total_len = 0u64;
+    let mut content_len = 0u64;
+    let mut over_limit = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if total_len == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(CappedAuditLine {
+                len: total_len,
+                terminated: false,
+                over_limit,
+            }));
+        }
+        let newline = available.iter().position(|b| *b == b'\n');
+        let take = newline.map_or(available.len(), |i| i + 1);
+        let content_take = newline.unwrap_or(take);
+        total_len += take as u64;
+        if !over_limit {
+            if content_len + content_take as u64 > MAX_AUDIT_LINE_BYTES {
+                over_limit = true;
+            } else {
+                raw.extend_from_slice(&available[..take]);
+                content_len += content_take as u64;
+            }
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(Some(CappedAuditLine {
+                len: total_len,
+                terminated: true,
+                over_limit,
+            }));
+        }
+    }
+}
+
 fn scan_chain_stream<R: BufRead>(mut reader: R) -> Result<StreamScan, AuditError> {
     let mut prev = "GENESIS".to_string();
     let mut count = 0usize;
@@ -360,17 +422,25 @@ fn scan_chain_stream<R: BufRead>(mut reader: R) -> Result<StreamScan, AuditError
     let mut ended_with_newline = true;
     let mut raw = Vec::new();
 
-    loop {
-        raw.clear();
-        let n = reader.read_until(b'\n', &mut raw)?;
-        if n == 0 {
-            break;
-        }
+    while let Some(line_read) = read_capped_audit_line(&mut reader, &mut raw)? {
         line_no += 1;
         let start_offset = offset;
-        offset += n as u64;
-        let terminated = raw.ends_with(b"\n");
+        offset += line_read.len;
+        let terminated = line_read.terminated;
         ended_with_newline = terminated;
+
+        if failure.is_none() && line_read.over_limit {
+            failure = Some(StreamFailure {
+                line: line_no,
+                reason: format!(
+                    "line exceeds the 64 MiB audit-line cap ({MAX_AUDIT_LINE_BYTES} bytes)"
+                ),
+                start_offset,
+                end_offset: offset,
+                terminated,
+                invalid_utf8: false,
+            });
+        }
 
         if failure.is_none() {
             match validate_stream_line(&raw, &prev) {
@@ -413,6 +483,26 @@ fn scan_chain_stream<R: BufRead>(mut reader: R) -> Result<StreamScan, AuditError
 pub struct ChainStatus {
     pub events: usize,
     pub head: String,
+}
+
+/// Verify a log streamed from any buffered reader. Unlike [`verify_chain`],
+/// this never holds the whole log in memory, so status/verification of a
+/// long-running agent's multi-megabyte log scales with one line rather than
+/// with total log size. Empty input is a valid empty chain.
+pub fn verify_chain_reader<R: BufRead>(reader: R) -> Result<ChainStatus, AuditError> {
+    let scan = scan_chain_stream(reader)?;
+    if let Some(failure) = scan.failure {
+        let reason = if failure.invalid_utf8 {
+            "stream did not contain valid UTF-8".to_string()
+        } else {
+            failure.reason
+        };
+        return Err(AuditError::Broken {
+            line: failure.line,
+            reason,
+        });
+    }
+    Ok(scan.status)
 }
 
 /// Verify a whole log's text. Empty text is a valid empty chain.
@@ -634,6 +724,37 @@ mod tests {
         let log = AuditLog::open(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), intact);
         assert_ne!(log.head(), "GENESIS");
+    }
+
+    #[test]
+    fn streamed_verification_matches_text_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let mut log = AuditLog::open(&path).unwrap();
+        log.append(&Event {
+            ts_unix: 1,
+            kind: EventKind::AgentStarted,
+            detail: serde_json::json!({}),
+        })
+        .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert_eq!(
+            verify_chain_reader(BufReader::new(bytes.as_slice())).unwrap(),
+            verify_chain(&text).unwrap()
+        );
+    }
+
+    #[test]
+    fn streamed_verification_rejects_invalid_utf8_as_a_chain_problem() {
+        let err = verify_chain_reader(BufReader::new(&b"\xff\xfe\n"[..])).unwrap_err();
+        match err {
+            AuditError::Broken { line, reason } => {
+                assert_eq!(line, 1);
+                assert!(reason.contains("UTF-8"), "reason: {reason}");
+            }
+            other => panic!("expected broken-chain error, got {other}"),
+        }
     }
 
     #[test]

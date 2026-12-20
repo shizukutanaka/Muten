@@ -105,17 +105,56 @@ first_seen_ms() {
 enumerate() {
     # wmctrl -lG: ID  desktop  x  y  w  h  host  title
     # We approximate coverage from geometry vs the root window size.
-    root_dims=$(xdotool getdisplaygeometry 2>/dev/null || echo "1920 1080")
-    sw=$(echo "$root_dims" | cut -d' ' -f1)
-    sh=$(echo "$root_dims" | cut -d' ' -f2)
+    # Never invent a denominator when measurement fails: a hard-coded
+    # 1920x1080 fallback silently rewrites every coverage_percent on
+    # hosts whose real display differs. Prefer the EWMH root geometry
+    # exposed through the already-required xprop; use xdotool only as
+    # an optional compatibility fallback, and fail explicitly if neither
+    # can measure the display.
+    root_dims=$(
+        xprop -root _NET_DESKTOP_GEOMETRY 2>/dev/null \
+            | sed -n 's/.*= *\([0-9][0-9]*\), *\([0-9][0-9]*\).*/\1 \2/p'
+    )
+    if [ -z "$root_dims" ] && command -v xdotool >/dev/null 2>&1; then
+        root_dims=$(xdotool getdisplaygeometry 2>/dev/null || true)
+    fi
+    sw=$(echo "$root_dims" | awk '{print $1}')
+    sh=$(echo "$root_dims" | awk '{print $2}')
+    extra=$(echo "$root_dims" | awk '{print $3}')
+    invalid_dims=0
+    case "$sw$sh" in
+        ''|*[!0-9]*) invalid_dims=1 ;;
+    esac
+    if [ -n "$extra" ] || [ -z "$sw" ] || [ -z "$sh" ] || [ "$invalid_dims" -eq 1 ] || \
+        [ "$sw" -le 0 ] || [ "$sh" -le 0 ]; then
+        echo "enumerate: display geometry unavailable from xprop or xdotool" 1>&2
+        exit 1
+    fi
 
     NOW_MS=$(now_ms)
     NEW_STATE="${STATE_FILE}.$$"
     : > "$NEW_STATE" 2>/dev/null || NEW_STATE=/dev/null
 
+    # Query the window list once and check its exit status before parsing.
+    # In a pipeline the trailing `while` would mask wmctrl's failure and the
+    # helper would print `[]` — falsely reporting protection blindness as an
+    # empty desktop.
+    if ! listing_file=$(mktemp "${TMPDIR:-${XDG_RUNTIME_DIR:-/tmp}}/muten-overlay-wmctrl.XXXXXX"); then
+        echo "enumerate: could not create a secure temporary window-list file" 1>&2
+        exit 1
+    fi
+    listing_err="${listing_file}.err"
+    if ! wmctrl -lG >"$listing_file" 2>"$listing_err"; then
+        err_detail=$(cat "$listing_err" 2>/dev/null || true)
+        rm -f "$listing_file" "$listing_err" 2>/dev/null || true
+        echo "enumerate: window enumeration failed: $err_detail" 1>&2
+        exit 1
+    fi
+    rm -f "$listing_err" 2>/dev/null || true
+
     printf '['
     first=1
-    wmctrl -lG 2>/dev/null | while IFS= read -r line; do
+    while IFS= read -r line; do
         id=$(echo "$line"   | awk '{print $1}')
         w=$(echo "$line"    | awk '{print $5}')
         h=$(echo "$line"    | awk '{print $6}')
@@ -189,7 +228,8 @@ enumerate() {
             printf '{"id":"%s","window":{"title":"%s","url":null,"coverage_percent":%s,"topmost":%s,"has_close_button":%s,"blocks_input":%s,"origin":"unknown","age_ms":%s}}' \
                 "$id" "$et" "$cov" "$topmost" "$has_close" "$blocks_input" "$age"
         fi
-    done
+    done < "$listing_file"
+    rm -f "$listing_file" 2>/dev/null || true
     printf ']\n'
 
     # Atomically replace the state with exactly the ids seen this sweep,

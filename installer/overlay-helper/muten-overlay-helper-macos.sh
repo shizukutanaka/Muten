@@ -86,15 +86,35 @@ enumerate() {
     NEW_STATE="${STATE_FILE}.$$"
     : > "$NEW_STATE" 2>/dev/null || NEW_STATE=/dev/null
 
-    # Screen size for coverage estimate.
-    dims=$(osascript -e 'tell application "Finder" to get bounds of window of desktop' 2>/dev/null || echo "0, 0, 1920, 1080")
+    # Screen size for coverage estimate. Never invent 1920x1080 when the
+    # measurement fails: that silently rewrites every coverage_percent on
+    # displays with any other geometry. Fail the enumeration explicitly so
+    # the daemon audits a sweep error instead of trusting fabricated input.
+    if ! dims=$(osascript -e 'tell application "Finder" to get bounds of window of desktop' 2>&1); then
+        echo "enumerate: desktop bounds unavailable: $dims" 1>&2
+        exit 1
+    fi
     sw=$(echo "$dims" | awk -F', ' '{print $3}')
     sh=$(echo "$dims" | awk -F', ' '{print $4}')
-    [ -z "$sw" ] && sw=1920
-    [ -z "$sh" ] && sh=1080
+    invalid_dims=0
+    case "$sw$sh" in
+        ''|*[!0-9]*) invalid_dims=1 ;;
+    esac
+    if [ "$invalid_dims" -eq 1 ] || [ "$sw" -le 0 ] || [ "$sh" -le 0 ]; then
+        echo "enumerate: desktop bounds unavailable or invalid: $dims" 1>&2
+        exit 1
+    fi
 
-    # List visible windows: appName, windowName, width, height.
-    raw=$(osascript <<'APPLESCRIPT' 2>/dev/null || true
+    # List visible windows: appName, windowName, width, height. A failure
+    # here (most commonly missing Accessibility permission) means protection
+    # is blind, not that the desktop is empty — return non-zero and preserve
+    # osascript's reason rather than silently emitting `[]`.
+    if ! err_file=$(mktemp "${TMPDIR:-/tmp}/muten-overlay-osascript-err.XXXXXX"); then
+        echo "enumerate: could not create a secure temporary error file" 1>&2
+        exit 1
+    fi
+    set +e
+    raw=$(osascript 2>"$err_file" <<'APPLESCRIPT'
 tell application "System Events"
     set out to ""
     repeat with proc in (every process whose visible is true)
@@ -122,6 +142,15 @@ tell application "System Events"
 end tell
 APPLESCRIPT
 )
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+        err_detail=$(cat "$err_file" 2>/dev/null || true)
+        rm -f "$err_file" 2>/dev/null || true
+        echo "enumerate: window enumeration failed: $err_detail" 1>&2
+        exit 1
+    fi
+    rm -f "$err_file" 2>/dev/null || true
 
     printf '['
     first=1
