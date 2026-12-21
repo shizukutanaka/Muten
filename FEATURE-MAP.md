@@ -147,3 +147,12 @@ from this map.
 - **Policy defaults**: `grep -n 'fn default_' crates/muten-audio/src/policy.rs`.
 - **Signal weights**: run `muten-overlay signals` (add `--json` for the
   machine-readable catalog) instead of reading the `W_*` constants.
+
+## Verification
+
+### Test / verification commands
+```bash
+cargo test --manifest-path crates/muten-audio/Cargo.toml    # audio crate (measured 2026-12-21: 131 passed)
+cargo test --manifest-path crates/muten-overlay/Cargo.toml  # overlay crate (measured 2026-12-21: 1381 passed)
+```
+There is no workspace-root Cargo.toml; each crate is tested independently.
