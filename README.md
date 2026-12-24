@@ -155,16 +155,15 @@ produces these.
 
 ## Status
 
-`muten-audio` v0.1.0 — 120 unit tests + 6 property tests + 7 CLI
-contract tests (133 total, all passing in the Linux `cargo test` run),
+`muten-audio` v0.1.0 — 137 tests total, all passing in the Linux
+`cargo test` run (measured 2026-12-24),
 `clippy -D warnings` clean, MSRV 1.75.0. The full
 watchdog behaviour is tested against a fake backend; the Windows
 helper and a real-machine run are pending verification.
 
-`muten-overlay` v0.6.0 — 1356 unit tests + 484 integration tests
-across 11 suites + 3 doc tests (1843 total, all passing in the Linux
-`cargo test` run; 27 of the integration tests are `cli_contract`),
-`clippy -D warnings` clean, MSRV 1.75.0.
+`muten-overlay` v0.6.0 — 1,855 tests total across all suites, all
+passing in the Linux `cargo test` run (measured 2026-12-24),
+`clippy -D warnings` clean, `cargo fmt --check` clean, MSRV 1.75.0.
 A ready-to-install CI workflow (format/lint/test, an MSRV build, and a
 supply-chain gate: cargo-audit + cargo-deny + gitleaks) is provided at
 [`docs/ci/ci.yml`](docs/ci/ci.yml); it is **not yet active** — the

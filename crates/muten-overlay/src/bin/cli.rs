@@ -23,7 +23,7 @@
 use clap::{Parser, Subcommand};
 use muten_overlay::confusables::sanitize_for_display;
 use muten_overlay::controller::{OverlayController, SubprocessController};
-use muten_overlay::sink::{merkle_root_of_log, MAX_AUDIT_LOG_BYTES};
+use muten_overlay::sink::{merkle_root_of_log, rotate_log, MAX_AUDIT_LOG_BYTES};
 use muten_overlay::{
     all_signals, classify, enforce, verify_chain, AuditEvent, AuditSink, ChainedFileSink, Decision,
     EnumeratedWindow, MemorySink, Monitor, NullController, OverlayWindow, Ruleset, RunConfig,
@@ -340,6 +340,13 @@ enum Cmd {
         /// no persisted trail defeats the point of running one.
         #[arg(long)]
         audit_log: PathBuf,
+        /// Rotate the audit log at a sweep boundary once it reaches this
+        /// many bytes. The current file is preserved under a timestamped
+        /// name and a fresh chain, linked by a log_rotation marker,
+        /// continues at the original path. Omit to keep appending to one
+        /// file indefinitely.
+        #[arg(long)]
+        max_audit_log_bytes: Option<u64>,
         /// If set, the daemon checks for this file's existence once per
         /// sweep and exits gracefully the moment it appears — a signal-free
         /// stop mechanism (keeps this crate `forbid(unsafe_code)`; a service
@@ -424,6 +431,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             interval_ms,
             alert_interval_ms,
             audit_log,
+            max_audit_log_bytes,
             stop_flag,
             metrics,
             helper_timeout_ms,
@@ -433,6 +441,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             interval_ms,
             alert_interval_ms,
             &audit_log,
+            max_audit_log_bytes,
             stop_flag.as_deref(),
             metrics.as_deref(),
             helper_timeout_ms,
@@ -1477,6 +1486,117 @@ impl AuditSink for CountingSink<'_> {
     }
 }
 
+struct ReplaceableFileSink {
+    inner: std::sync::Mutex<ChainedFileSink>,
+}
+
+impl ReplaceableFileSink {
+    fn new(sink: ChainedFileSink) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(sink),
+        }
+    }
+
+    fn replace(&self, sink: ChainedFileSink) {
+        *self.inner.lock().unwrap() = sink;
+    }
+
+    fn head(&self) -> String {
+        self.inner.lock().unwrap().head()
+    }
+}
+
+impl AuditSink for ReplaceableFileSink {
+    fn emit(&self, ev: &AuditEvent) {
+        self.inner.lock().unwrap().emit(ev);
+    }
+}
+
+fn rotation_candidate_path(
+    audit_log: &std::path::Path,
+    timestamp_ms: u64,
+    serial: u32,
+) -> std::path::PathBuf {
+    let mut path = audit_log.as_os_str().to_os_string();
+    let suffix = if serial == 0 {
+        format!(".{timestamp_ms}")
+    } else {
+        format!(".{timestamp_ms}.{serial}")
+    };
+    path.push(suffix);
+    std::path::PathBuf::from(path)
+}
+
+fn unique_rotation_path(
+    audit_log: &std::path::Path,
+    timestamp_ms: u64,
+) -> Result<std::path::PathBuf, String> {
+    for serial in 0..1000u32 {
+        let candidate = rotation_candidate_path(audit_log, timestamp_ms, serial);
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(e) => {
+                return Err(format!(
+                    "checking rotation target {}: {e}",
+                    candidate.display()
+                ))
+            }
+        }
+    }
+    Err(format!(
+        "could not find an unused rotation target for {} at timestamp {timestamp_ms}",
+        audit_log.display()
+    ))
+}
+
+fn rotate_daemon_audit_log(
+    sink: &ReplaceableFileSink,
+    audit_log: &std::path::Path,
+    max_bytes: u64,
+    timestamp_ms: u64,
+) -> Result<(), String> {
+    let size = match std::fs::metadata(audit_log) {
+        Ok(metadata) => metadata.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "checking audit log {} size: {e}",
+                audit_log.display()
+            ))
+        }
+    };
+    if size < max_bytes {
+        return Ok(());
+    }
+
+    let archive_path = unique_rotation_path(audit_log, timestamp_ms)?;
+    std::fs::rename(audit_log, &archive_path).map_err(|e| {
+        format!(
+            "rotating audit log {} to {}: {e}",
+            audit_log.display(),
+            archive_path.display()
+        )
+    })?;
+    let new_sink = rotate_log(&archive_path, audit_log, timestamp_ms).map_err(|e| {
+        format!(
+            "rotating audit log {} into a continued chain at {} failed after the old log was preserved as {}: {e}",
+            archive_path.display(),
+            audit_log.display(),
+            archive_path.display()
+        )
+    })?;
+    sink.replace(new_sink);
+    eprintln!(
+        "muten-overlay daemon: rotated audit log {} ({} bytes) to {}; continued chain at {}",
+        audit_log.display(),
+        size,
+        archive_path.display(),
+        audit_log.display()
+    );
+    Ok(())
+}
+
 /// Run the real, continuous protection loop against a live host.
 ///
 /// Unlike `cmd_monitor` (which replays a fixed window list against
@@ -1505,6 +1625,7 @@ fn cmd_daemon(
     interval_ms: u64,
     alert_interval_ms: Option<u64>,
     audit_log: &std::path::Path,
+    max_audit_log_bytes: Option<u64>,
     stop_flag: Option<&std::path::Path>,
     metrics: Option<&std::path::Path>,
     helper_timeout_ms: u64,
@@ -1532,8 +1653,9 @@ fn cmd_daemon(
     );
 
     let mut mon = Monitor::new(rs);
-    let sink = ChainedFileSink::open(audit_log)
+    let file_sink = ChainedFileSink::open(audit_log)
         .map_err(|e| format!("opening audit log {}: {e}", audit_log.display()))?;
+    let sink = ReplaceableFileSink::new(file_sink);
     // Wraps `sink`, tallying block/suspicious/scareware counts in O(1) per
     // event so `--metrics` can be rewritten every sweep without re-scanning
     // a potentially weeks-old, multi-megabyte audit log each time.
@@ -1642,6 +1764,9 @@ fn cmd_daemon(
         } else if new_dismiss_attempts && dismiss_failures_failing {
             eprintln!("muten-overlay daemon: window dismissal recovered");
             dismiss_failures_failing = false;
+        }
+        if let Some(max_bytes) = max_audit_log_bytes {
+            rotate_daemon_audit_log(&sink, audit_log, max_bytes, now_ms())?;
         }
         // Rewritten every sweep, not once at shutdown: a daemon meant to
         // run for weeks needs node_exporter's textfile collector to see
@@ -1784,5 +1909,22 @@ mod tests {
         assert_eq!(paint("Block", C_RED, false), "Block");
         // Empty code (color-off path) → plain text even when on.
         assert_eq!(paint("Block", "", true), "Block");
+    }
+
+    #[test]
+    fn rotation_target_uses_a_serial_instead_of_reusing_a_taken_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_log = dir.path().join("audit.log");
+        let first = rotation_candidate_path(&audit_log, 1_234, 0);
+        let second = rotation_candidate_path(&audit_log, 1_234, 1);
+        let third = rotation_candidate_path(&audit_log, 1_234, 2);
+
+        assert_eq!(unique_rotation_path(&audit_log, 1_234).unwrap(), first);
+        std::fs::write(&first, "first").unwrap();
+        assert_eq!(unique_rotation_path(&audit_log, 1_234).unwrap(), second);
+        std::fs::write(&second, "second").unwrap();
+        assert_eq!(unique_rotation_path(&audit_log, 1_234).unwrap(), third);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "second");
     }
 }

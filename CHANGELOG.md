@@ -22,6 +22,52 @@ and [Conventional Commits](https://www.conventionalcommits.org/).
   Normalization now preserves dotted digit runs so single-digit octets such
   as `1.2.3.4` are not collapsed before the scan.
 
+### Fixed — muten-overlay: `normalize_host_for_match` is now idempotent
+
+- The host normalizer stripped exactly one trailing dot, so `".."`
+  normalized to `"."` and then to `""` on a second pass — the same
+  host could compare differently depending on how many times it had
+  been through the pipeline. It now strips all trailing dots (a
+  well-formed host carries at most one root dot). Found by the
+  `normalize_host_for_match_idempotent_bounded` property test during
+  the DR-13 verification pass; regression cases are pinned in
+  `normalize_host_strips_all_trailing_dots`.
+
+### Verified — WO-1: cargo verification backlog cleared (2026-12-24)
+
+- The full suites were compiled and run locally: muten-overlay 1,855
+  tests and muten-audio 137 tests, all passing; `clippy -D warnings`
+  clean on both crates. DR-12 (ClickFix FileFix/TerminalFix) is
+  RESOLVED, including its teeth check (reverting the `filefix` block
+  turns the dedicated test red). The stale "cargo-unverified" caveats
+  in `docs/FEATURE_AUDIT_2026H2.md` are lifted, README test counts now
+  cite the measured totals, and `cargo fmt` was applied to the two
+  overlay files that had drifted (`src/confusables.rs`,
+  `src/controller.rs`) so `cargo fmt --check` is clean.
+
+### Added — muten-overlay: opt-in daemon audit-log rotation
+
+- `muten-overlay daemon` gains `--max-audit-log-bytes <BYTES>`. At a
+  sweep boundary, once the active audit log reaches the configured size,
+  the daemon preserves it under a timestamped sibling name
+  (`<audit-log>.<unix-ms>`, with a serial suffix on a same-timestamp
+  collision), starts a replacement chain at the original path with a
+  `log_rotation` first event, and continues writing there. The marker's
+  committed `old_head`/`old_count` are the `verify_chain_continued`
+  boundary relation, so rotation does not erase or overwrite the prior
+  segment and tampering with the handoff breaks verification.
+- Rotation is strictly opt-in: omitting the flag leaves the long-running
+  daemon on the existing single-file append behavior. A verification or
+  I/O failure during rotation is fatal like other audit-log fatal I/O
+  (exit 1) rather than letting protection continue silently without a
+  trustworthy audit trail.
+- Added real-binary, real-file `cli_contract` e2e coverage for the size
+  trigger, preservation of the old segment, the `log_rotation` first
+  event, continued writes after rotation, archive verification, the
+  `verify_chain_continued` head relationship, and fatal exit when rotation
+  is asked to continue from a broken chain. A CLI unit test covers
+  collision-safe serial naming without overwriting same-timestamp files.
+
 ### Fixed — muten-audio: concurrent writers no longer fork the audit chain
 
 - The audit log has two writers by design — the resident agent holds
