@@ -5,6 +5,23 @@ and [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Added — muten-overlay: new detection signal (E67)
+
+- **`ip_address_displayed`** (W=15, InterfaceInterference) — a bare dotted
+  IPv4 literal in an alert-shaped window title, displayed as false proof
+  that the page knows the victim's network identity (the CypherLoc pattern).
+  Unlike `ip_alarm_lure`, no alarm vocabulary is required. Detection uses a
+  hand-written four-octet scan of the normalized title (each octet 1–3
+  digits and ≤255), scans titles only rather than URLs, adds no dependency,
+  and is suppressed for `user_initiated` windows so router-admin and real
+  network-configuration dialogs do not fire. Full lens wiring: T1566
+  Phishing, Authority persuasion, TrustBuild lifecycle stage, General victim
+  profile, Small loss magnitude, TechVendor impersonation family, and no
+  determinate extraction vector (the same deliberate pure-lure treatment as
+  `ip_alarm_lure`); fingerprint and triage derive from those mappings.
+  Normalization now preserves dotted digit runs so single-digit octets such
+  as `1.2.3.4` are not collapsed before the scan.
+
 ### Fixed — muten-overlay: `normalize_host_for_match` is now idempotent
 
 - The host normalizer stripped exactly one trailing dot, so `".."`

@@ -537,6 +537,7 @@ impl Verdict {
             "windows_activation_scam",
             "av_brand_renewal_scam",
             "ip_alarm_lure",
+            "ip_address_displayed",
             "fake_scanner_cue",
             "windows_defender_alert_lure",
             "tech_support_chat_lure",
@@ -736,6 +737,9 @@ fn signal_phrase(signal: &str) -> &str {
         }
         "ip_alarm_lure" => {
             "claims the user's IP address has been hacked, flagged, or compromised"
+        }
+        "ip_address_displayed" => {
+            "displays a bare IPv4 address in the alert as false proof that the page knows the victim's network identity — a CypherLoc-style legitimacy prop; legitimate system security alerts do not need to present the victim's IP address as evidence"
         }
         "package_fee_lure" => {
             "claims a package or shipment is on hold and demands a customs or release fee"
@@ -982,6 +986,7 @@ const W_CRYPTO_DRAIN: i32 = 25; // wallet-drain overlay: wallet alarm / coerce-c
 const W_SCREEN_SHARE: i32 = 20; // instructs victim to share screen/desktop with a "support agent"
 const W_QR_CODE_LURE: i32 = 20; // QR/quishing overlay: qr_noun + verify_action (FBI IC3 2025)
 const W_IP_ALARM: i32 = 20; // "your IP address has been hacked/flagged" — tech-support scam staple
+const W_IP_ADDRESS_DISPLAYED: i32 = 15; // bare IPv4 literal shown as false authenticity proof (CypherLoc); weak alone, stacks with alert geometry
 const W_PACKAGE_FEE: i32 = 20; // customs/delivery fee scam: package_noun + fee_demand (FTC 2024 #2)
 const W_SEXTORTION: i32 = 25; // webcam recording + crypto payment demand (FBI IC3 2024 +42% YoY)
 const W_GIFT_CARD_DEMAND: i32 = 30; // gift-card payment demand: card_noun + buy/send-codes (FTC #1 tech-support loss)
@@ -1085,6 +1090,7 @@ pub fn signal_weight(name: &str) -> Option<i32> {
         "screen_share_lure" => Some(W_SCREEN_SHARE),
         "qr_code_lure" => Some(W_QR_CODE_LURE),
         "ip_alarm_lure" => Some(W_IP_ALARM),
+        "ip_address_displayed" => Some(W_IP_ADDRESS_DISPLAYED),
         "package_fee_lure" => Some(W_PACKAGE_FEE),
         "sextortion_lure" => Some(W_SEXTORTION),
         "gift_card_demand" => Some(W_GIFT_CARD_DEMAND),
@@ -1177,6 +1183,7 @@ fn is_high_fidelity(signal: &str) -> bool {
             | "screen_share_lure"
             | "qr_code_lure"
             | "ip_alarm_lure"
+            | "ip_address_displayed"
             | "package_fee_lure"
             | "sextortion_lure"
             | "gift_card_demand"
@@ -1364,6 +1371,7 @@ pub fn all_signals() -> Vec<SignalInfo> {
         "wallet_connect_popup_lure",
         "fake_browser_security_warning",
         "notification_permission_bait",
+        "ip_address_displayed",
     ];
     NAMES
         .iter()
@@ -2084,6 +2092,21 @@ pub fn classify(w: &OverlayWindow, rules: &Ruleset) -> Verdict {
     if alert_shaped && confusables::has_ip_alarm_lure(&normalized_title) {
         score += rules.weight_of("ip_alarm_lure", W_IP_ALARM);
         signals.push("ip_alarm_lure".into());
+    }
+
+    // Bare IPv4 literal displayed as false-authenticity proof (DR-13 —
+    // CypherLoc, Barracuda 2026-05). Unlike ip_alarm_lure this needs no alarm
+    // vocabulary: the literal itself is the legitimacy prop. Weight is low
+    // because an IP alone is weak evidence; it is meant to stack with
+    // fullscreen/no-close geometry. In addition to alert_shaped, suppress
+    // user-initiated windows explicitly: router admin pages and real network
+    // configuration dialogs legitimately display IP literals.
+    if alert_shaped
+        && w.origin != Origin::UserInitiated
+        && confusables::has_ip_address_displayed(&normalized_title)
+    {
+        score += rules.weight_of("ip_address_displayed", W_IP_ADDRESS_DISPLAYED);
+        signals.push("ip_address_displayed".into());
     }
 
     // Package / parcel customs-fee lure (FTC 2024 — imposter-scam delivery
@@ -5562,6 +5585,9 @@ mod tests {
         };
         // Single-firing trigger titles (same as the additive-contract test).
         let cases: &[(&str, &str)] = &[
+            // Four total digits stay below contains_phone_number's 7-digit
+            // threshold, so this title isolates ip_address_displayed.
+            ("ip_address_displayed", "network identity 1.2.3.4"),
             (
                 "pet_sale_scam",
                 "french bulldog pup for sale — pay crate deposit before shipping",
@@ -7220,6 +7246,140 @@ mod tests {
         );
     }
 
+    // ── DR-13: ip_address_displayed ───────────────────────────────────────
+
+    #[test]
+    fn ip_address_displayed_fires_on_alert_shaped_window() {
+        let rules = Ruleset::default();
+        let w = OverlayWindow {
+            title: "security alert — 203.0.113.7".into(),
+            url: None,
+            coverage_percent: 95,
+            topmost: true,
+            has_close_button: false,
+            blocks_input: false,
+            origin: Origin::Unsolicited,
+            age_ms: 200,
+        };
+        let v = classify(&w, &rules);
+        assert!(
+            v.signals.iter().any(|s| s == "ip_address_displayed"),
+            "expected ip_address_displayed; got {:?}",
+            v.signals
+        );
+        assert!(v.score >= W_IP_ADDRESS_DISPLAYED);
+        assert!(
+            !v.signals.iter().any(|s| s == "ip_alarm_lure"),
+            "bare-literal positive must not depend on ip_alarm_lure; got {:?}",
+            v.signals
+        );
+    }
+
+    #[test]
+    fn ip_address_displayed_fires_on_single_digit_octets() {
+        let rules = Ruleset::default();
+        let w = OverlayWindow {
+            title: "network identity 1.2.3.4".into(),
+            url: None,
+            coverage_percent: 95,
+            topmost: true,
+            has_close_button: false,
+            blocks_input: false,
+            origin: Origin::Unsolicited,
+            age_ms: 200,
+        };
+        let v = classify(&w, &rules);
+        assert!(
+            v.signals.iter().any(|s| s == "ip_address_displayed"),
+            "single-digit octets must survive normalization and fire; got {:?}",
+            v.signals
+        );
+    }
+
+    #[test]
+    fn ip_address_displayed_does_not_fire_on_version_string() {
+        let rules = Ruleset::default();
+        let w = OverlayWindow {
+            title: "chrome version 114.0.5735.90 update required".into(),
+            url: None,
+            coverage_percent: 95,
+            topmost: true,
+            has_close_button: false,
+            blocks_input: false,
+            origin: Origin::Unsolicited,
+            age_ms: 200,
+        };
+        let v = classify(&w, &rules);
+        assert!(
+            !v.signals.iter().any(|s| s == "ip_address_displayed"),
+            "version octet >255 must not fire ip_address_displayed; got {:?}",
+            v.signals
+        );
+    }
+
+    #[test]
+    fn ip_address_displayed_is_suppressed_for_user_initiated_window() {
+        let rules = Ruleset::default();
+        let w = OverlayWindow {
+            title: "router status — gateway ip 203.0.113.7".into(),
+            url: None,
+            coverage_percent: 95,
+            topmost: true,
+            has_close_button: false,
+            blocks_input: false,
+            origin: Origin::UserInitiated,
+            age_ms: 3_000,
+        };
+        let v = classify(&w, &rules);
+        assert!(
+            !v.signals.iter().any(|s| s == "ip_address_displayed"),
+            "user-initiated network window must suppress ip_address_displayed; got {:?}",
+            v.signals
+        );
+    }
+
+    #[test]
+    fn ip_address_displayed_does_not_scan_url() {
+        let rules = Ruleset::default();
+        let w = OverlayWindow {
+            title: "security warning".into(),
+            url: Some("http://203.0.113.7/warning".into()),
+            coverage_percent: 95,
+            topmost: true,
+            has_close_button: false,
+            blocks_input: false,
+            origin: Origin::Unsolicited,
+            age_ms: 200,
+        };
+        let v = classify(&w, &rules);
+        assert!(
+            !v.signals.iter().any(|s| s == "ip_address_displayed"),
+            "URL host must not feed the title-only ip_address_displayed scan; got {:?}",
+            v.signals
+        );
+    }
+
+    #[test]
+    fn ip_address_displayed_does_not_fire_without_alert_shape() {
+        let rules = Ruleset::default();
+        let w = OverlayWindow {
+            title: "what is my ip — 203.0.113.7".into(),
+            url: None,
+            coverage_percent: 15,
+            topmost: false,
+            has_close_button: true,
+            blocks_input: false,
+            origin: Origin::Unsolicited,
+            age_ms: 3_000,
+        };
+        let v = classify(&w, &rules);
+        assert!(
+            !v.signals.iter().any(|s| s == "ip_address_displayed"),
+            "non-alert-shaped window must not fire ip_address_displayed; got {:?}",
+            v.signals
+        );
+    }
+
     // ── E26: gift_card_demand ─────────────────────────────────────────────
 
     #[test]
@@ -8277,7 +8437,7 @@ mod tests {
     }
 
     /// Single source of truth for the curated set of content / AND-pair and
-    /// structural-URL detection signals that `classify()` can emit (E1–E66).
+    /// structural-URL detection signals that `classify()` can emit (E1–E67).
     /// Both the registry-completeness guard and the full-wiring guard below
     /// consume this one list, so a new content signal is declared in exactly
     /// one place for the meta-tests — no second copy to drift out of sync.
@@ -8353,6 +8513,8 @@ mod tests {
         "fake_browser_security_warning",
         // E66
         "notification_permission_bait",
+        // E67
+        "ip_address_displayed",
     ];
 
     /// Registry-completeness guard (Gap B). Every content signal that
@@ -8360,7 +8522,7 @@ mod tests {
     /// enumerable via `all_signals()` — otherwise an MDM operator listing
     /// signals (the `signals` CLI subcommand) to build a blocklist would
     /// never learn the signal exists. This cross-checks the curated
-    /// `CONTENT_SIGNALS` list (every AND-pair content signal E1–E66 and the
+    /// `CONTENT_SIGNALS` list (every AND-pair content signal E1–E67 and the
     /// structural URL signals) against the registry. Adding a
     /// `signals.push("x")` in `classify()` without adding `"x"` to the NAMES
     /// array fails here.
@@ -8470,6 +8632,9 @@ mod tests {
 
         // (signal, a title that fires exactly that one content signal)
         let cases: &[(&str, &str)] = &[
+            // Four total digits stay below contains_phone_number's 7-digit
+            // threshold, so this title isolates ip_address_displayed.
+            ("ip_address_displayed", "network identity 1.2.3.4"),
             (
                 "pet_sale_scam",
                 "french bulldog pup for sale — pay crate deposit before shipping",

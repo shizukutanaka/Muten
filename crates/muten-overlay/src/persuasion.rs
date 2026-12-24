@@ -122,6 +122,7 @@ pub fn principles_of(signal: &str) -> &'static [PersuasionPrinciple] {
         | "tech_support_chat_lure"
         | "toad_case_number_lure"
         | "otp_interception_scam"
+        | "ip_address_displayed"
         | "healthcare_scam" => &[Authority],
 
         // ── Authority + Intimidation: official-looking source AND a threat
@@ -266,6 +267,7 @@ mod tests {
         assert_eq!(principles_of("brand_impersonation"), &[Authority]);
         assert_eq!(principles_of("software_subscription_scam"), &[Authority]);
         assert_eq!(principles_of("tech_support_chat_lure"), &[Authority]);
+        assert_eq!(principles_of("ip_address_displayed"), &[Authority]);
     }
 
     #[test]

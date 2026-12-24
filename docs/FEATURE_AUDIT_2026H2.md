@@ -305,7 +305,32 @@ confirms it builds and the new tests pass:
   `clickfix_fires_on_filefix_terminalfix_phrases` fails, restore) before
   marking this ~~DR-12~~ RESOLVED.
 
-### [OPEN ★★] DR-13: No signal for a literal IP address shown in an alert
+### [RESOLVED 2026-12-24] DR-13: No signal for a literal IP address shown in an alert
+Implemented as spec'd below as signal E67, `ip_address_displayed`
+(`src/confusables.rs`, `src/lib.rs`). The detector scans only the
+normalized title with a hand-written four-octet IPv4 parser (1–3 digits
+per octet, each ≤255, token-boundaried, no regex or new dependency), is
+gated by `alert_shaped`, and is additionally suppressed for
+`Origin::UserInitiated` so router-admin/network-configuration windows do
+not fire. `collapse_spread_characters` now preserves dotted digit runs;
+without that guard the normalizer collapsed `1.2.3.4` to `1234` before
+the scanner could see it. Weight is exactly 15, and the signal is wired
+through the registry, weight/override path, explanation text, categories
+(InterfaceInterference), MITRE (T1566), persuasion (Authority), lifecycle
+(TrustBuild), targeting (General), magnitude (Small), and impersonation
+(TechVendor); extraction is deliberately empty because the literal is a
+pure trust-building lure with no determinate cash-out channel of its own.
+Positive/negative tests cover `203.0.113.7` in an alert-shaped window,
+single-digit octets (`1.2.3.4`), the non-firing version string
+`114.0.5735.90` (octet >255), user-initiated suppression, non-alert-shaped
+suppression, and confirmation that the URL host is not scanned. The exact
+weight and operator override path are covered by isolating `1.2.3.4`
+(which stays below `contains_phone_number`'s 7-digit threshold).
+Verified with working local cargo on 2026-12-24: `cargo test --offline`
+green across every suite — 1365 library unit + 3 CLI unit + 496 integration
++ 3 doc tests = 1867 passed, 0 failed — plus `cargo clippy --offline
+--all-targets -- -D warnings` clean and `cargo fmt --check` clean.
+The original spec text follows, kept for the record.
 **Evidence**: CypherLoc (Barracuda 2026-05) displays the victim's public
 IP on the lure page for false authenticity. muten's existing `ip_alarm`
 signal (`src/lib.rs`, `W_IP_ALARM`) requires alarm vocabulary
@@ -650,10 +675,11 @@ same sweep. Prove teeth by reverting to the single strict parse.
   vocabulary) code is now **written** in `src/confusables.rs` +
   `tests/scoring_scenarios.rs`, but **cargo-unverified** — verify it via
   either path below, prove the new tests have teeth by reverting the
-  `filefix` block, then flip DR-12 to RESOLVED. DR-13/DR-14 (CypherLoc
-  IP-display and IT-helpdesk signals) are still spec-only, unimplemented
-  — do those next. The blocklist/docs half of the 2026-H2 refresh is
-  already landed and needs no compilation.
+  `filefix` block, then flip DR-12 to RESOLVED. DR-14 (the generalized
+  CypherLoc IT-helpdesk heuristic) is still spec-only and unimplemented;
+  DR-13 (the CypherLoc IP-display signal) was implemented and verified on
+  2026-12-24. The blocklist/docs half of the 2026-H2 refresh is already
+  landed and needs no compilation.
 - **Single highest-leverage action — DR-16 (repository owner, one
   manual step)**: install `docs/ci/ci.yml` as `.github/workflows/ci.yml`
   (automated sessions cannot — both push channels empirically rejected,

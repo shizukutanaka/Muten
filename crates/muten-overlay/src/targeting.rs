@@ -234,6 +234,7 @@ pub fn victim_profile_of(signal: &str) -> Option<VictimProfile> {
         | "fake_copyright_scam"         // DMCA notice: any internet user
         | "sextortion_lure"             // webcam claim: broad (any adult user)
         | "ip_alarm_lure"               // IP alarm: any internet user
+        | "ip_address_displayed"        // displayed IP-as-proof: any internet user
         | "qr_code_lure"                // QR/quishing: any smartphone user
         | "clickfix_instruction"        // ClickFix: any desktop user
         | "screen_share_lure"           // screen share: cross-context (IT + elder)
@@ -409,6 +410,7 @@ mod tests {
             "prize_lure",
             "sextortion_lure",
             "ip_alarm_lure",
+            "ip_address_displayed",
         ] {
             assert_eq!(
                 victim_profile_of(s),

@@ -117,6 +117,7 @@ pub fn abused_authority_of(signal: &str) -> Option<AbusedAuthority> {
         "fake_bsod_lure"                // fake Windows BSOD / kernel panic
         | "fake_scanner_cue"            // fake AV scan "threats found"
         | "ip_alarm_lure"               // "your IP has been hacked" — TSS staple
+        | "ip_address_displayed"        // victim IP shown as legitimacy proof — TSS/CypherLoc staple
         | "windows_defender_alert_lure" // Microsoft Defender brand abuse
         | "windows_activation_scam"     // fake Windows/Office activation
         | "av_brand_renewal_scam"       // McAfee/Norton/Avast expiry
@@ -217,6 +218,7 @@ mod tests {
             "fake_bsod_lure",
             "fake_scanner_cue",
             "ip_alarm_lure",
+            "ip_address_displayed",
             "windows_defender_alert_lure",
             "windows_activation_scam",
             "av_brand_renewal_scam",
