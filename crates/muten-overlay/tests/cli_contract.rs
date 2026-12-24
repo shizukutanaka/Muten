@@ -3,6 +3,8 @@
 //! window JSON on stdin, so they exercise the real argument parsing,
 //! serialization, and process exit codes end to end.
 
+#[cfg(unix)]
+use muten_overlay::sink::verify_chain_continued;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -349,6 +351,29 @@ fn verify_rejects_over_cap_audit_log_before_hashing() {
 // (mirroring controller.rs's own `fake_helper` unit-test technique) so the
 // whole probe→loop→dismiss→audit→graceful-stop path is exercised end to end,
 // not just the library call underneath it.
+
+#[cfg(unix)]
+fn audit_rotation_archives(dir: &std::path::Path, log_name: &str) -> Vec<std::path::PathBuf> {
+    let prefix = format!("{log_name}.");
+    let daemon_lock = format!("{log_name}.lock");
+    let sink_lock = format!("{log_name}.sink.lock");
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with(&prefix)
+                        && name != daemon_lock.as_str()
+                        && name != sink_lock.as_str()
+                })
+        })
+        .collect();
+    paths.sort();
+    paths
+}
 
 #[cfg(unix)]
 fn write_fake_daemon_helper(dir: &std::path::Path) -> std::path::PathBuf {
@@ -1296,4 +1321,202 @@ fn daemon_startup_cohort_window_never_treated_as_very_new() {
             "a window present since the daemon's first sweep must never be scored as very_new: {log_text}"
         );
     }
+}
+
+/// End-to-end proof for DR-4: with `--max-audit-log-bytes`, the real daemon
+/// rotates a size-capped audit log at a sweep boundary, preserves the old
+/// file under a timestamped sibling name, starts the replacement file with a
+/// `log_rotation` marker, and keeps writing events into that continued chain.
+#[cfg(unix)]
+#[test]
+fn daemon_rotates_audit_log_at_size_cap_and_preserves_chain_continuity() {
+    let dir = tempfile::tempdir().unwrap();
+    let helper = write_fake_daemon_helper(dir.path());
+    let audit_log = dir.path().join("audit.log");
+    let stop_flag = dir.path().join("stop");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_muten-overlay"))
+        .args([
+            "daemon",
+            helper.to_str().unwrap(),
+            "--audit-log",
+            audit_log.to_str().unwrap(),
+            "--interval-ms",
+            "25",
+            "--stop-flag",
+            stop_flag.to_str().unwrap(),
+            "--max-audit-log-bytes",
+            "1000",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut rotation_observed = false;
+    while std::time::Instant::now() < deadline {
+        let active_text = std::fs::read_to_string(&audit_log).unwrap_or_default();
+        let first_kind = active_text
+            .lines()
+            .next()
+            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .and_then(|event| event["kind"].as_str().map(str::to_owned));
+        if !audit_rotation_archives(dir.path(), "audit.log").is_empty()
+            && first_kind.as_deref() == Some("log_rotation")
+            && active_text.lines().count() >= 2
+        {
+            rotation_observed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    std::fs::write(&stop_flag, "").unwrap();
+    let out = child.wait_with_output().expect("daemon exits");
+    assert!(
+        rotation_observed,
+        "daemon never produced a rotated archive plus a continued active log; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "daemon must stop gracefully after rotation: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let active_text = std::fs::read_to_string(&audit_log).expect("continued audit log written");
+    let mut active_lines = active_text.lines();
+    let first_event: serde_json::Value =
+        serde_json::from_str(active_lines.next().expect("rotation marker")).unwrap();
+    assert_eq!(first_event["kind"], "log_rotation");
+    assert_eq!(first_event["seq"], 0);
+    let committed_old_head = first_event["detail"]["old_head"]
+        .as_str()
+        .expect("rotation marker commits the preceding chain head");
+
+    let second_event: serde_json::Value =
+        serde_json::from_str(active_lines.next().expect("event after rotation")).unwrap();
+    assert_eq!(second_event["seq"], 1);
+    assert_eq!(second_event["prev_hash"], first_event["hash"]);
+
+    let archives = audit_rotation_archives(dir.path(), "audit.log");
+    assert!(
+        !archives.is_empty(),
+        "the old audit log must be preserved, not overwritten or deleted"
+    );
+    let mut matching_archive = None;
+    for path in archives {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let last_hash = text
+            .lines()
+            .last()
+            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .and_then(|event| event["hash"].as_str().map(str::to_owned));
+        if last_hash.as_deref() == Some(committed_old_head) {
+            matching_archive = Some((path, text));
+            break;
+        }
+    }
+    let (archive_path, archive_text) = matching_archive
+        .unwrap_or_else(|| panic!("no preserved archive has final head {committed_old_head}"));
+    assert_eq!(
+        first_event["detail"]["old_count"].as_u64().unwrap(),
+        archive_text.lines().count() as u64,
+        "the marker must commit the exact event count of the preceding file"
+    );
+
+    let (verify_code, _) = run(&["verify", archive_path.to_str().unwrap()], "");
+    assert_eq!(
+        verify_code, 0,
+        "the preserved archive must remain a valid hash chain"
+    );
+    verify_chain_continued(&active_text, committed_old_head)
+        .expect("the active log must continue from the preserved archive's head");
+}
+
+/// A rotation-time verification failure is fatal, not a silent loss of the
+/// audit trail: the helper corrupts the already-open log before the second
+/// sweep, the size check then attempts rotation from a broken chain, and the
+/// daemon must exit 1 while preserving that segment under its rotation name.
+#[cfg(unix)]
+#[test]
+fn daemon_rotation_verification_failure_is_fatal_and_preserves_old_segment() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join("corrupting-helper.sh");
+    let audit_log = dir.path().join("audit.log");
+    let count_file = dir.path().join("enumerate-count");
+    let stop_flag = dir.path().join("stop");
+    let json = r#"[{"id":"w1","window":{"title":"your computer is infected call microsoft support 1-800-555-0100","coverage_percent":100,"topmost":true,"has_close_button":false,"blocks_input":true,"origin":"unsolicited","age_ms":200}}]"#;
+    let broken = "x".repeat(11_000);
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n\
+         --probe) exit 0 ;;\n\
+         enumerate)\n\
+           count=0\n\
+           if [ -f '{count_file}' ]; then count=$(cat '{count_file}'); fi\n\
+           echo $((count + 1)) > '{count_file}'\n\
+           if [ \"$count\" -eq 1 ]; then printf '%s\\n' '{broken}' > '{audit_log}'; fi\n\
+           echo '{json}' ;;\n\
+         dismiss) exit 0 ;;\n\
+         *) exit 1 ;;\n\
+         esac\n",
+        count_file = count_file.display(),
+        audit_log = audit_log.display(),
+        broken = broken,
+        json = json,
+    );
+    std::fs::write(&helper, script).unwrap();
+    let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&helper, perms).unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_muten-overlay"))
+        .args([
+            "daemon",
+            helper.to_str().unwrap(),
+            "--audit-log",
+            audit_log.to_str().unwrap(),
+            "--interval-ms",
+            "20",
+            "--stop-flag",
+            stop_flag.to_str().unwrap(),
+            "--max-audit-log-bytes",
+            "10000",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let _ = std::fs::write(&stop_flag, "");
+    let out = child.wait_with_output().expect("daemon exits");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "rotation from a broken chain must be fatal, not silently continued: {stderr}"
+    );
+    assert!(
+        stderr.contains("failed after the old log was preserved as"),
+        "the fatal error must name the preserved segment: {stderr}"
+    );
+    assert!(
+        stderr.contains("invalid JSON") || stderr.contains("chain broken"),
+        "the fatal error must carry the verification failure: {stderr}"
+    );
+
+    let archives = audit_rotation_archives(dir.path(), "audit.log");
+    assert_eq!(
+        archives.len(),
+        1,
+        "the broken segment must remain available for forensic inspection"
+    );
+    assert!(
+        std::fs::metadata(&archives[0]).unwrap().len() >= 11_000,
+        "the preserved segment must not be truncated or overwritten"
+    );
 }

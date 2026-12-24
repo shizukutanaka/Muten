@@ -5,6 +5,29 @@ and [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Added — muten-overlay: opt-in daemon audit-log rotation
+
+- `muten-overlay daemon` gains `--max-audit-log-bytes <BYTES>`. At a
+  sweep boundary, once the active audit log reaches the configured size,
+  the daemon preserves it under a timestamped sibling name
+  (`<audit-log>.<unix-ms>`, with a serial suffix on a same-timestamp
+  collision), starts a replacement chain at the original path with a
+  `log_rotation` first event, and continues writing there. The marker's
+  committed `old_head`/`old_count` are the `verify_chain_continued`
+  boundary relation, so rotation does not erase or overwrite the prior
+  segment and tampering with the handoff breaks verification.
+- Rotation is strictly opt-in: omitting the flag leaves the long-running
+  daemon on the existing single-file append behavior. A verification or
+  I/O failure during rotation is fatal like other audit-log fatal I/O
+  (exit 1) rather than letting protection continue silently without a
+  trustworthy audit trail.
+- Added real-binary, real-file `cli_contract` e2e coverage for the size
+  trigger, preservation of the old segment, the `log_rotation` first
+  event, continued writes after rotation, archive verification, the
+  `verify_chain_continued` head relationship, and fatal exit when rotation
+  is asked to continue from a broken chain. A CLI unit test covers
+  collision-safe serial naming without overwriting same-timestamp files.
+
 ### Fixed — muten-audio: concurrent writers no longer fork the audit chain
 
 - The audit log has two writers by design — the resident agent holds
