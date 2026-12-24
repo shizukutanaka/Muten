@@ -684,11 +684,13 @@ pub fn normalize_host_for_match(s: &str) -> String {
     let s = expand_ligatures(s);
     let s = strip_invisibles(&s);
     let s = strip_combining_marks(&s);
-    let mut out = fold_host_confusables(&s).to_ascii_lowercase();
-    if out.ends_with('.') {
-        out.pop();
-    }
-    out
+    let out = fold_host_confusables(&s).to_ascii_lowercase();
+    // Strip *all* trailing dots, not just one: a fully-qualified host
+    // carries at most one root dot, and stripping a single dot made the
+    // function non-idempotent (".." -> "." -> ""), so the same host
+    // could normalize differently depending on how many times it had
+    // already been through the pipeline.
+    out.trim_end_matches('.').to_owned()
 }
 
 /// True if `c` is a zero-width, formatting, BiDi-control, C0 control, or
@@ -5204,6 +5206,21 @@ mod tests {
     #[test]
     fn normalize_host_lowercases() {
         assert_eq!(normalize_host_for_match("Evil.EXAMPLE"), "evil.example");
+    }
+
+    #[test]
+    fn normalize_host_strips_all_trailing_dots() {
+        // One root dot is the well-formed case; repeated trailing dots
+        // are malformed and must collapse the same way, otherwise the
+        // function is not idempotent (".." -> "." -> "").
+        assert_eq!(normalize_host_for_match("example.com."), "example.com");
+        assert_eq!(normalize_host_for_match("example.com.."), "example.com");
+        assert_eq!(normalize_host_for_match("."), "");
+        assert_eq!(normalize_host_for_match(".."), "");
+        assert_eq!(
+            normalize_host_for_match(&normalize_host_for_match("..")),
+            normalize_host_for_match("..")
+        );
     }
 
     #[test]
