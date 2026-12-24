@@ -5,6 +5,18 @@ and [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Verified — WO-1: cargo verification backlog cleared (2026-12-24)
+
+- The full suites were compiled and run locally: muten-overlay 1,855
+  tests and muten-audio 137 tests, all passing; `clippy -D warnings`
+  clean on both crates. DR-12 (ClickFix FileFix/TerminalFix) is
+  RESOLVED, including its teeth check (reverting the `filefix` block
+  turns the dedicated test red). The stale "cargo-unverified" caveats
+  in `docs/FEATURE_AUDIT_2026H2.md` are lifted, README test counts now
+  cite the measured totals, and `cargo fmt` was applied to the two
+  overlay files that had drifted (`src/confusables.rs`,
+  `src/controller.rs`) so `cargo fmt --check` is clean.
+
 ### Fixed — muten-audio: concurrent writers no longer fork the audit chain
 
 - The audit log has two writers by design — the resident agent holds

@@ -5970,7 +5970,9 @@ mod tests {
         assert!(has_clickfix_instruction("open file explorer and paste"));
         assert!(has_clickfix_instruction("open terminal and paste"));
         assert!(has_clickfix_instruction("paste in the terminal"));
-        assert!(has_clickfix_instruction("paste the following into powershell"));
+        assert!(has_clickfix_instruction(
+            "paste the following into powershell"
+        ));
     }
 
     /// The FileFix/TerminalFix surface nouns are common in ordinary IT
