@@ -129,14 +129,15 @@ from this map.
 
 ## 4. How to re-measure this map
 
-- **Test counts** (measured 2026-12-12 on this branch's base commit):
-  `cd crates/muten-audio && cargo test --offline` → 111 passed
-  (lib 99 + cli_contract 6 + properties 6);
-  `cd crates/muten-overlay && cargo test --offline` → 1832 passed
-  (lib 1342, bin 3, cli_contract 27, scoring_scenarios 244,
-  properties 157, blocklist_coverage 17, helper_contract 12,
-  benign_corpus 7, scareware_properties 8, composed_evasion 5,
-  monitor_properties 4, doc-tests 3, helper references 3).
+- **Test counts** (measured 2026-12-24):
+  `cd crates/muten-audio && cargo test --offline` → 137 passed
+  (lib 122 + cli_contract 9 + properties 6);
+  `cd crates/muten-overlay && cargo test --offline` → 1872 passed
+  (lib 1366, bin 4, cli_contract 35, scoring_scenarios 244,
+  properties 158, blocklist_coverage 17, helper_contract 12,
+  benign_corpus 8, scareware_properties 8, composed_evasion 5,
+  monitor_properties 4, doc-tests 3, linux_helper_reference 3,
+  macos_helper_reference 4, wayland_helper_reference 1).
   Note: the counts in the root README's Status section are older and
   lower — the test run is the source of truth.
 - **CLI surface**: `grep -n 'enum Command' crates/muten-audio/src/bin/cli.rs`
@@ -152,7 +153,7 @@ from this map.
 
 ### Test / verification commands
 ```bash
-cargo test --manifest-path crates/muten-audio/Cargo.toml    # audio crate (measured 2026-12-21: 131 passed)
-cargo test --manifest-path crates/muten-overlay/Cargo.toml  # overlay crate (measured 2026-12-21: 1381 passed)
+cargo test --manifest-path crates/muten-audio/Cargo.toml    # audio crate (measured 2026-12-24: 137 passed)
+cargo test --manifest-path crates/muten-overlay/Cargo.toml  # overlay crate (measured 2026-12-24: 1872 passed)
 ```
 There is no workspace-root Cargo.toml; each crate is tested independently.

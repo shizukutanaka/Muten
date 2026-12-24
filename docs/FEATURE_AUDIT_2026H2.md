@@ -422,46 +422,54 @@ results readable from any future session via the GitHub Actions API,
 removing the "needs a local-cargo session" prerequisite from every
 other open item.
 
-### [OPEN ★★★] DR-21: the Japanese detection surface is 50× larger than the Japanese benign corpus guarding it
+### [RESOLVED ★★★ — verified 2026-12-24] DR-21: the Japanese detection surface was 50× larger than the Japanese benign corpus guarding it
 **Literature basis**: empirical scam/phishing-detection work (TASR and
 the wider TSS measurement literature cited in `THREAT_INTEL_2026.md`)
 reports a **false-positive rate against a realistic corpus** as a
 first-class result, because an over-broad content rule is invisible
 until it is tested against legitimate data at scale.
 
-**Measured here** (counts are reproducible from the repo):
+**Original measurement** (reproducible from the pre-WO-12 repo state):
 
 | | detection surface | benign corpus guarding it | ratio |
 |---|---|---|---|
 | **Japanese** | **502** distinct JP string literals in `src/confusables.rs` + `src/lib.rs` (exact count: any literal containing kana/CJK) | **10** JP titles in `tests/benign_corpus.rs` | **50 : 1** |
 | Non-Japanese | ~1,745 lowercase multi-word EN literals *(loose heuristic — indicative only)* | 58 titles | ~30 : 1 |
 
-`BENIGN_TITLES` totals **68** hand-authored entries across 7 categories.
+**Resolution measured on 2026-12-24**:
 
-**Why this matters.** muten is a Japan-market product and its Japanese
-vocabulary is its largest single body of detection logic, yet it is the
-*least* guarded: roughly 50 JP detection terms per JP benign title,
-~1.7× thinner than the already-thin English side. Any JP term that is
-too broad — a bare `警告`, `重要`, `確認` inside a longer AND-pair, say —
-would fire on legitimate Japanese software and nothing in the suite
-would notice.
+- `JP_BENIGN_TITLES` now has **77** entries (was 10); the combined benign
+  corpus has **135** entries (58 non-JP + 77 JP). The same literal-count
+  method now measures **527** distinct JP literals, so the JP coverage
+  ratio improved from **50 : 1** to approximately **6.8 : 1**.
+- The first expanded-corpus run was red exactly as intended: **9/77 JP
+  titles (11.69%)** fired a content signal in alert-shaped geometry.
+  The false positives were in `credential_harvest_cue`, `alarm_density`,
+  `government_grant_scam`, `healthcare_scam`, `immigration_visa_scam`,
+  and `job_scam`.
+- The rules were tightened without deleting the benign titles or the JP
+  detection vocabulary: identity verification now requires a credential/
+  personal-data or account-jeopardy conjunct; explicitly negated JP scan
+  results do not count as alarm-word saturation; municipal/insurance
+  deadline and confirmation wording requires the conditional-receipt or
+  benefit-pressure conjunct; bare visa renewal-fee and remote-work cost
+  nouns require pressure/extraction framing.
+- Final measured content-signal fire rate is **0/135 (0.00%) overall**
+  and **0/77 (0.00%) JP** in both the alert-shaped stress geometry and
+  ordinary user-initiated geometry. The hard assertion remains zero; the
+  test now prints the numeric rate as well as the JP corpus size guard.
+- The corresponding scam-positive tests remain green: the full
+  `muten-overlay` library suite passed after the tightening (1,366/1,366
+  library tests in the local verification run), including the Japanese
+  positive cases for the six adjusted detectors.
 
-**Two methodological gaps, both from the literature's standard:**
-1. **The corpus is imagined, not sampled.** Every one of the 68 titles
-   was hand-written by the author, so it can only contain the false
-   positives someone thought of. Published FPR figures use collected
-   real-world data precisely to escape that bias.
-2. **No false-positive *rate* is ever produced.** `benign_corpus.rs`
-   asserts a binary "no content signal fires on any of these" — it
-   passes or it fails. There is no measured FPR against any realistic
-   distribution, so the repo's FP-aversion claim has no number behind it.
-
-**Fix**: see **WO-12**. Expand the JP benign corpus toward parity with
-the JP detection surface, and report a rate rather than a boolean.
-**Deliberately not done blind here**: adding benign titles is *expected*
-to turn some tests red, and each red is a genuine over-broad-rule bug —
-that is the entire value of the exercise. Adding them in a session that
-cannot run `cargo` would push tests whose outcome nobody can see.
+The combined benign corpus remains hand-authored rather than sampled from real
+machines. That limitation is now explicit in the test header: the 0/N
+rate bounds the imagined false positives represented in the corpus, and
+is still not the literature's collected-real-world-corpus standard.
+Within the scope of DR-21/WO-12 — correcting the 50:1 JP imbalance,
+measuring real false positives, tightening the exposed rules, and
+reporting a numeric rate — this item is resolved.
 
 ### [OPEN ★★★] DR-20: 28% of the topic-agnostic detection budget is dead on every real host
 **Literature basis**: Liu, Pun et al., *"Understanding, Measuring, and

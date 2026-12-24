@@ -5,6 +5,29 @@ and [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Fixed — muten-overlay: Japanese benign corpus expansion and false-positive tightening (DR-21 / WO-12)
+
+- Expanded the Japanese benign-title corpus from 10 to **77** entries
+  (combined corpus: 135), drawn from Japanese OS/desktop UI, browser and
+  productivity title conventions, finance/government notifications, and
+  adversarial-benign security-product wording. The corpus test now prints
+  a numeric content-signal fire rate (`N/total`, overall and JP) while
+  keeping the hard assertion at zero, and guards the JP corpus size at
+  50+ entries.
+- The first expanded run measured real false positives: 9/77 JP titles
+  (11.69%) fired in alert-shaped stress geometry. The affected rules were
+  tightened with additional context conjuncts rather than by deleting
+  titles or detection vocabulary: identity verification requires a
+  credential/personal-data or account-jeopardy cue, explicitly negated
+  scan results no longer count as alarm-word saturation, municipal and
+  insurance deadline/workflow wording requires receipt/benefit pressure,
+  bare visa renewal fees require urgency pressure, and remote-work cost
+  nouns require payment/extraction framing.
+- Final measured content-signal fire rate: **0/135 (0.00%) overall and
+  0/77 (0.00%) Japanese** in both alert-shaped stress geometry and
+  ordinary user-initiated geometry. The corresponding Japanese
+  scam-positive tests remain green.
+
 ### Added — muten-overlay: new detection signal (E67)
 
 - **`ip_address_displayed`** (W=15, InterfaceInterference) — a bare dotted

@@ -1981,7 +1981,51 @@ pub fn has_alarm_density(s: &str) -> bool {
         "ランサムウェア", // ransomuwea — ransomware (fake ransomware alerts)
         "トロイ",         // toroi — Trojan (short for トロイの木馬, trojan horse)
     ];
-    ALARM_WORDS.iter().filter(|&&w| s.contains(w)).count() >= 3
+    ALARM_WORDS
+        .iter()
+        .filter(|&&w| unnegated_alarm_occurrence(s, w))
+        .count()
+        >= 3
+}
+
+/// Whether `needle` occurs in `s` outside an explicit Japanese negative
+/// scan-result clause. Negative security results ("…は検出されませんでした")
+/// legitimately enumerate the same threat nouns that scareware stacks as fear
+/// words; counting those occurrences would invert the meaning of the text.
+/// The clause scan starts at the matched term and stops at sentence-ending
+/// punctuation so a negative result does not suppress independent alarm text
+/// in a later clause.
+fn unnegated_alarm_occurrence(s: &str, needle: &str) -> bool {
+    if !needle.chars().any(is_cjk) {
+        return s.contains(needle);
+    }
+    s.match_indices(needle)
+        .any(|(start, _)| !in_japanese_negative_result_clause(s, start))
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}')
+}
+
+fn in_japanese_negative_result_clause(s: &str, byte_start: usize) -> bool {
+    const NEGATIVE_RESULT_PREDICATES: &[&str] = &[
+        "検出されません",
+        "検出しません",
+        "検出せず",
+        "見つかりません",
+        "確認されません",
+        "検出なし",
+    ];
+
+    let rest = &s[byte_start..];
+    let clause_end = rest
+        .char_indices()
+        .find_map(|(i, c)| matches!(c, '。' | '.' | '!' | '！' | '?' | '？' | '\n').then_some(i))
+        .unwrap_or(rest.len());
+    let clause = &rest[..clause_end];
+    NEGATIVE_RESULT_PREDICATES
+        .iter()
+        .any(|predicate| clause.contains(predicate))
 }
 
 /// Detect "do not close / turn off / exit / restart" retention instructions in a
@@ -2085,11 +2129,37 @@ pub fn has_credential_harvest_cue(s: &str) -> bool {
         || has("不審なログイン")                              // suspicious login
         || has("不正なログイン")                              // unauthorized login
         || has("異常なログイン"); // abnormal login
-    let jp_cred_instruction = (has("アカウント") && has("確認")) // verify account
-        || (has("パスワード") && has("確認"))                    // confirm password
-        || (has("パスワード") && has("再入力"))                  // re-enter password
-        || has("本人確認")                                       // identity verification
-        || has("身元確認")                                       // identity check
+
+    // Japanese verification wording is part of ordinary authentication and
+    // account-recovery UX far more often than its English counterpart, so the
+    // account/identity cues need a second credential- or jeopardy-specific
+    // conjunct. In particular, "本人確認" (identity verification) and
+    // "アカウント … 確認" appear in legitimate banking, LINE, and municipal
+    // login flows; they become phishing evidence when paired with a request
+    // for reusable credential/personal data or with account-recovery framing.
+    let jp_account_verify_with_jeopardy = has("アカウント")
+        && has("確認")
+        && (has("再開")
+            || has("復旧")
+            || has("回復")
+            || has("停止")
+            || has("凍結")
+            || has("ロック")
+            || has("制限")
+            || has("不正")
+            || has("不審")
+            || has("異常"));
+    let jp_identity_data_demand = (has("本人確認") || has("身元確認"))
+        && (has("情報を入力")
+            || has("個人情報")
+            || has("口座情報")
+            || has("クレジットカード")
+            || has("暗証番号")
+            || has("パスワード"));
+    let jp_cred_instruction = jp_account_verify_with_jeopardy
+        || (has("パスワード") && has("確認")) // confirm password
+        || (has("パスワード") && has("再入力")) // re-enter password
+        || jp_identity_data_demand
         || (has("アカウント") && has("再開")); // reactivate account (phish lure)
 
     account_alarm || cred_instruction || jp_account_alarm || jp_cred_instruction
@@ -3338,7 +3408,7 @@ pub fn has_healthcare_scam(s: &str) -> bool {
         || has("国民健康保険"); // national health insurance (JP)
 
     // benefit_urgency: expiry, approval, or "free" claim urgency
-    let benefit_urgency = has("will expire")
+    let direct_benefit_urgency = has("will expire")
         || has("expiring soon")
         || has("is about to expire")
         || has("claim your free")
@@ -3355,8 +3425,14 @@ pub fn has_healthcare_scam(s: &str) -> bool {
         || has("受給期限")   // benefit-claim deadline (JP)
         || has("期限切れ")   // expired / about to expire (JP)
         || has("無料で受け取る") // receive for free (JP)
-        || has("申請期限")   // application deadline (JP)
         || has("給付が承認"); // benefit has been approved (JP)
+
+    // 申請期限 (application deadline) is routine, legitimate enrollment
+    // information. Retain it as evidence only when the same text carries a
+    // benefit-allure or approval cue rather than merely stating a deadline.
+    let jp_deadline_with_benefit_pressure =
+        has("申請期限") && (has("無料で受け取る") || has("給付が承認") || has("受給期限"));
+    let benefit_urgency = direct_benefit_urgency || jp_deadline_with_benefit_pressure;
 
     health_benefit && benefit_urgency
 }
@@ -3422,14 +3498,25 @@ pub fn has_job_scam(s: &str) -> bool {
         || has("upfront fee")
         || has("refundable deposit")
         || has("security deposit")
-        || has("kit fee")
-        || has("登録料")  // registration fee (JP)
+        || has("kit fee");
+    // Japanese cost nouns are also ordinary employer reimbursement and
+    // procurement vocabulary ("機材費の精算", "初期費用見積もり"). Keep them,
+    // but require extraction framing showing that the worker is being asked
+    // to pay or front the money; a bare cost noun is not a job-scam tell.
+    let jp_fee_noun = has("登録料")  // registration fee (JP)
         || has("機材費") // equipment cost (JP)
         || has("保証金") // security deposit (JP)
         || has("入会金") // membership/entrance fee (JP)
         || has("初期費用"); // initial cost / setup fee (JP)
+    let jp_fee_extraction = has("必要")
+        || has("前払い")
+        || has("先払い")
+        || has("入金")
+        || has("振込")
+        || has("お預け");
+    let jp_fee_gate = jp_fee_noun && jp_fee_extraction;
 
-    job_offer && fee_gate
+    job_offer && (fee_gate || jp_fee_gate)
 }
 
 /// E37 — Tax authority impersonation scam.
@@ -3594,9 +3681,15 @@ pub fn has_immigration_visa_scam(s: &str) -> bool {
         || has("不法滞在") // illegal overstay (JP)
         || has("強制送還") // deportation / forced repatriation (JP)
         || has("在留資格の失効") // residence status expired (JP)
-        || has("更新料") // renewal fee (JP)
         || has("オーバーステイ"); // overstay (JP)
-    immigration_doc && status_threat
+
+    // A bare 更新料 (renewal fee) is ordinary immigration-office vocabulary:
+    // legitimate visa renewal pages ask for the fee without any scam. It only
+    // contributes when paired with pressure wording; direct status threats
+    // above remain sufficient on their own.
+    let jp_renewal_fee_pressure =
+        has("更新料") && (has("今すぐ") || has("至急") || has("期限内") || has("支払期限"));
+    immigration_doc && (status_threat || jp_renewal_fee_pressure)
 }
 
 /// E40 — Government grant / stimulus scam.
@@ -3632,7 +3725,7 @@ pub fn has_government_grant_scam(s: &str) -> bool {
         || has("公的補助") // public assistance (JP)
         || has("国庫補助") // national treasury grant (JP)
         || has("給付が決定"); // benefit has been decided (JP)
-    let claim_barrier = has("claim your grant")
+    let direct_claim_barrier = has("claim your grant")
         || has("claim your funds")
         || has("collect your check")
         || has("application fee required")
@@ -3646,12 +3739,18 @@ pub fn has_government_grant_scam(s: &str) -> bool {
         || has("claim now before deadline")
         || has("disbursement fee")
         || has("今すぐ申請") // apply now (JP)
-        || has("給付金を受け取るには") // to receive the benefit payment (JP)
-        || has("手数料が必要") // fee is required (JP)
-        || has("申請期限") // application deadline (JP)
+        || has("手数料が必要"); // fee is required (JP)
+
+    // Japanese municipal benefit workflow wording is ambiguous in isolation:
+    // real agencies publish application deadlines, application procedures,
+    // and "confirmation required" notices. Keep those cues, but require the
+    // conditional-receipt hook used by benefit scams before they count.
+    let jp_receipt_condition = has("給付金を受け取るには"); // to receive the benefit payment (JP)
+    let jp_application_pressure = has("申請期限") // application deadline (JP)
         || has("期限内にお申し込み") // apply within the deadline (JP)
         || has("給付金の申請手続き") // benefit application procedure (JP)
         || has("確認が必要です"); // confirmation required (JP)
+    let claim_barrier = direct_claim_barrier || (jp_receipt_condition && jp_application_pressure);
     grant_program && claim_barrier
 }
 
