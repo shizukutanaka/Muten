@@ -5,6 +5,17 @@ and [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Fixed — muten-overlay: `normalize_host_for_match` is now idempotent
+
+- The host normalizer stripped exactly one trailing dot, so `".."`
+  normalized to `"."` and then to `""` on a second pass — the same
+  host could compare differently depending on how many times it had
+  been through the pipeline. It now strips all trailing dots (a
+  well-formed host carries at most one root dot). Found by the
+  `normalize_host_for_match_idempotent_bounded` property test during
+  the DR-13 verification pass; regression cases are pinned in
+  `normalize_host_strips_all_trailing_dots`.
+
 ### Verified — WO-1: cargo verification backlog cleared (2026-12-24)
 
 - The full suites were compiled and run locally: muten-overlay 1,855
