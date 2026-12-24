@@ -55,7 +55,7 @@ Exit codes: 0 success, 1 error (message on stderr), 2 unmute denied
 | Signal catalog | `signals` (`--json`) | 0 always | Every built-in signal with default weight, dark-pattern category, MITRE ATT&CK IDs, plain-language description |
 | Daemon-loop demo | `monitor <windows.json>` (`--sweeps` default 1, `--audit-log`, `--metrics`, `--json`) | 0 ok, 1 error | Prometheus textfile metrics: `muten_sweeps_total`, `muten_dismissals_total`, `muten_blocks_total`, `muten_suspicious_total`, `muten_scareware_total` |
 | Triage worklist | `triage <windows.json\|->` (`--rules`, `--json`) | 0 / 6 / 1 (as `enforce`) | Windows ordered by response priority P1..P4 with urgency score and campaign bucket |
-| Production protection loop | `daemon <helper>` (`--audit-log` **required**, `--interval-ms` default 1000, `--alert-interval-ms`, `--stop-flag`, `--rules`) | 0 graceful stop, 1 helper probe failure / lock held / fatal I/O | Single-instance lock `<audit-log>.lock`; helper override via `$MUTEN_OVERLAY_HELPER` |
+| Production protection loop | `daemon <helper>` (`--audit-log` **required**, `--interval-ms` default 1000, `--alert-interval-ms`, `--stop-flag`, `--rules`, `--max-audit-log-bytes`) | 0 graceful stop, 1 helper probe failure / lock held / fatal I/O | Single-instance lock `<audit-log>.lock`; helper override via `$MUTEN_OVERLAY_HELPER`; opt-in size-based audit-log rotation preserves `<audit-log>.<unix-ms>` and continues a `log_rotation`-linked chain at `<audit-log>` |
 
 ### 1.4 muten-overlay library (`crates/muten-overlay/src/`)
 

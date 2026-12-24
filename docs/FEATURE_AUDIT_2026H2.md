@@ -204,7 +204,21 @@ e2e test with a fake `lswt` stub emitting that captured real format
 (same harness as `linux_helper_reference.rs`/`macos_helper_reference.rs`),
 NOT a stub emitting a guessed format.
 
-### [OPEN ★★] DR-4: No log rotation across a multi-week run
+### [RESOLVED 2026-12-24] DR-4: No log rotation across a multi-week run
+Implemented daemon-side, size-based rotation behind the explicit
+`--max-audit-log-bytes <BYTES>` flag. At a sweep boundary the daemon renames
+the current log to `<audit-log>.<unix-ms>` (plus a serial suffix if that
+name is already taken), calls `rotate_log` so the replacement at the
+original path starts with a `log_rotation` marker committing the old head,
+and swaps its live sink to that continued chain. Rotation verification or
+I/O failure is fatal (exit 1); without the flag the daemon keeps appending
+to the single original file as before. `cli_contract.rs` gained
+real-binary/real-file e2e coverage proving the old file remains, the new
+file continues from its head under `verify_chain_continued`, events keep
+being written after the marker, and a broken-chain rotation exits 1 while
+preserving the segment for inspection.
+The original finding text follows, kept for the record.
+
 The audit log is a single ever-growing file. `verify_chain_continued` (in
 `src/sink.rs`) already supports verifying a chain that spans a rotation
 boundary — only the rotation mechanism itself (when/how to cut a new
