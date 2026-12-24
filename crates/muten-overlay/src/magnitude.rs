@@ -167,6 +167,7 @@ pub fn magnitude_of(signal: &str) -> Option<LossMagnitude> {
         | "windows_defender_alert_lure" // Defender brand → tech-support call: $200–$500
         | "fake_scanner_cue"            // fake AV scan → tech-support call: $200–$500
         | "ip_alarm_lure"               // "IP hacked" → tech-support call: $200–$500
+        | "ip_address_displayed"        // IP-as-proof → tech-support call: $200–$500
         | "tech_support_chat_lure"      // live-chat tech-support pivot: $200–$500
         | "toad_case_number_lure"               // TOAD call → tech-support extraction: $200–$500
         | "fake_browser_security_warning"       // fake SSL warning → call → tech-support: $200–$500
@@ -310,6 +311,7 @@ mod tests {
             "windows_defender_alert_lure",
             "fake_scanner_cue",
             "ip_alarm_lure",
+            "ip_address_displayed",
             "tech_support_chat_lure",
         ] {
             assert_eq!(

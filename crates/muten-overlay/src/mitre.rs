@@ -72,6 +72,7 @@ pub fn techniques_of(signal: &str) -> &'static [&'static str] {
         | "crypto_drain_lure"
         | "qr_code_lure"
         | "ip_alarm_lure"
+        | "ip_address_displayed"
         | "package_fee_lure"
         | "sextortion_lure"
         | "gift_card_demand"
@@ -192,6 +193,7 @@ mod tests {
         assert_eq!(techniques_of("download_trap_lure"), &["T1566"]);
         assert_eq!(techniques_of("qr_code_lure"), &["T1566"]);
         assert_eq!(techniques_of("ip_alarm_lure"), &["T1566"]);
+        assert_eq!(techniques_of("ip_address_displayed"), &["T1566"]);
         assert_eq!(techniques_of("gift_card_demand"), &["T1566"]);
         assert_eq!(techniques_of("refund_scam_cue"), &["T1566"]);
         assert_eq!(techniques_of("national_id_alarm"), &["T1566"]);

@@ -326,6 +326,7 @@ mod tests {
             "urgency_countdown",
             "alarm_density",
             "ip_alarm_lure",
+            "ip_address_displayed",
             "phone_number",
             "fullscreen",
             "topmost",

@@ -1339,7 +1339,12 @@ pub fn collapse_spread_characters(s: &str) -> String {
                 letters.push(chars[k + 1]);
                 k += 2;
             }
-            if letters.chars().count() >= MIN_RUN {
+            // Dotted digit runs are structural data (IPv4 literals and
+            // version numbers), not spread-out words: collapsing them would
+            // erase the dots the IPv4 scanner needs.
+            let dotted_digit_run = letters.chars().all(|c| c.is_ascii_digit())
+                && chars[i + 1..k].iter().step_by(2).all(|&c| c == '.');
+            if letters.chars().count() >= MIN_RUN && !dotted_digit_run {
                 out.push_str(&letters);
                 // `k` points at the separator following the last letter (or n);
                 // leave it unconsumed so the trailing boundary is preserved.
@@ -2515,6 +2520,69 @@ pub fn has_ip_alarm_lure(s: &str) -> bool {
         || has("breach");
 
     ip_subject && alarm_word
+}
+
+/// DR-13 / E67 — a dotted IPv4 literal displayed in the alert text itself.
+///
+/// CypherLoc-style scareware pages display the victim's public IP address as
+/// false "proof" that the page knows something about the machine. Unlike
+/// [`has_ip_alarm_lure`], this detector requires no alarm vocabulary: the bare
+/// literal is the tell. It deliberately scans only the normalized title text
+/// (never the URL) and uses a hand-written octet scan rather than a regex so
+/// the crate keeps its no-new-dependencies constraint.
+///
+/// A valid match is exactly four dot-separated octets of 1–3 ASCII digits,
+/// each at most 255. Both ends must be token boundaries and the run must not
+/// continue into another digit or dot, so a four-component version string with
+/// an out-of-range component (`114.0.5735.90`) or a longer dotted number
+/// (`1.2.3.4.5`) does not fire. The `alert_shaped` guard is applied by
+/// `classify()`; this helper only recognizes the literal.
+#[must_use]
+pub fn has_ip_address_displayed(s: &str) -> bool {
+    fn octet_boundary_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'.'
+    }
+
+    let bytes = s.as_bytes();
+    for start in 0..bytes.len() {
+        if !bytes[start].is_ascii_digit() {
+            continue;
+        }
+        if start > 0 && octet_boundary_byte(bytes[start - 1]) {
+            continue;
+        }
+
+        let mut pos = start;
+        let mut valid = true;
+        for octet_index in 0..4 {
+            let octet_start = pos;
+            let mut value = 0_u16;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() && pos - octet_start < 3 {
+                value = value * 10 + u16::from(bytes[pos] - b'0');
+                pos += 1;
+            }
+
+            let digit_count = pos - octet_start;
+            if digit_count == 0 || value > 255 || (pos < bytes.len() && bytes[pos].is_ascii_digit())
+            {
+                valid = false;
+                break;
+            }
+
+            if octet_index < 3 {
+                if pos >= bytes.len() || bytes[pos] != b'.' {
+                    valid = false;
+                    break;
+                }
+                pos += 1;
+            }
+        }
+
+        if valid && (pos == bytes.len() || !octet_boundary_byte(bytes[pos])) {
+            return true;
+        }
+    }
+    false
 }
 
 /// E24 — Package / parcel customs-fee lure.
@@ -5970,7 +6038,9 @@ mod tests {
         assert!(has_clickfix_instruction("open file explorer and paste"));
         assert!(has_clickfix_instruction("open terminal and paste"));
         assert!(has_clickfix_instruction("paste in the terminal"));
-        assert!(has_clickfix_instruction("paste the following into powershell"));
+        assert!(has_clickfix_instruction(
+            "paste the following into powershell"
+        ));
     }
 
     /// The FileFix/TerminalFix surface nouns are common in ordinary IT
@@ -6959,6 +7029,46 @@ mod tests {
         assert!(!has_ip_alarm_lure("network security tips for 2025"));
         // Legitimate CAPTCHA page
         assert!(!has_ip_alarm_lure("verify you are not a robot"));
+    }
+
+    // ── has_ip_address_displayed ─────────────────────────────────────────
+
+    #[test]
+    fn ip_address_displayed_fires_on_bare_ipv4_literal() {
+        assert!(has_ip_address_displayed("security alert — 203.0.113.7"));
+        assert!(has_ip_address_displayed("203.0.113.7"));
+        assert!(has_ip_address_displayed("warning: 1.2.3.4"));
+    }
+
+    #[test]
+    fn ip_address_displayed_accepts_octet_boundaries() {
+        assert!(has_ip_address_displayed("ip 0.0.0.0 shown"));
+        assert!(has_ip_address_displayed("ip 255.255.255.255 shown"));
+        assert!(has_ip_address_displayed("ip 001.002.003.004 shown"));
+    }
+
+    #[test]
+    fn ip_address_displayed_rejects_out_of_range_version_string() {
+        assert!(!has_ip_address_displayed(
+            "chrome version 114.0.5735.90 update"
+        ));
+        assert!(!has_ip_address_displayed("octet 256.1.1.1 invalid"));
+    }
+
+    #[test]
+    fn ip_address_displayed_rejects_longer_or_embedded_dotted_numbers() {
+        assert!(!has_ip_address_displayed("version 1.2.3.4.5"));
+        assert!(!has_ip_address_displayed("abc203.0.113.7"));
+        assert!(!has_ip_address_displayed("203.0.113.7abc"));
+        assert!(!has_ip_address_displayed("203.0.113"));
+    }
+
+    #[test]
+    fn normalize_preserves_dotted_digit_run_for_ip_scan() {
+        assert_eq!(normalize_for_match("1.2.3.4"), "1.2.3.4");
+        let normalized = normalize_for_match("warning 1.2.3.4 alert");
+        assert!(normalized.contains("1.2.3.4"));
+        assert!(has_ip_address_displayed(&normalized));
     }
 
     // ── has_package_fee_lure ──────────────────────────────────────────────

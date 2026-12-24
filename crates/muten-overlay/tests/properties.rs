@@ -827,6 +827,12 @@ proptest! {
 
     // ── E23: ip_alarm_lure ────────────────────────────────────────────────
 
+    /// has_ip_address_displayed never panics on arbitrary Unicode input.
+    #[test]
+    fn has_ip_address_displayed_never_panics(s in ".*") {
+        let _ = muten_overlay::confusables::has_ip_address_displayed(&s);
+    }
+
     /// has_ip_alarm_lure never panics on arbitrary Unicode input.
     #[test]
     fn has_ip_alarm_lure_never_panics(s in ".*") {

@@ -215,6 +215,7 @@ pub fn stage_of(signal: &str) -> Option<ScamStage> {
         | "phone_number"                // a support phone number is displayed
         | "blocklist_phone"             // a KNOWN scam phone number is displayed
         | "fake_browser_security_warning" // fake browser security warning = trust-building via impersonated UI
+        | "ip_address_displayed"         // victim IP shown as false authenticity proof
         => Some(ScamStage::TrustBuild),
 
         // Window geometry, delivery mechanism, or evasion signals — these
@@ -337,6 +338,10 @@ mod tests {
         assert_eq!(stage_of("authority_lure"), Some(ScamStage::TrustBuild));
         assert_eq!(stage_of("phone_number"), Some(ScamStage::TrustBuild));
         assert_eq!(stage_of("blocklist_phone"), Some(ScamStage::TrustBuild));
+        assert_eq!(
+            stage_of("ip_address_displayed"),
+            Some(ScamStage::TrustBuild)
+        );
     }
 
     // ── Geometry / mechanic signals have no stage ────────────────────────────

@@ -123,6 +123,7 @@ pub fn category_of(signal: &str) -> Option<DarkPatternCategory> {
         | "screen_share_lure"
         | "qr_code_lure"
         | "ip_alarm_lure"
+        | "ip_address_displayed"
         | "package_fee_lure"
         | "sextortion_lure"
         | "gift_card_demand" => Some(InterfaceInterference),
@@ -231,6 +232,10 @@ mod tests {
         );
         assert_eq!(
             category_of("blocklist_title"),
+            Some(DarkPatternCategory::InterfaceInterference)
+        );
+        assert_eq!(
+            category_of("ip_address_displayed"),
             Some(DarkPatternCategory::InterfaceInterference)
         );
         assert_eq!(
