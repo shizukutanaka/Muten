@@ -236,7 +236,15 @@ Authenticode/Sigstore signing, `cargo-semver-checks` CI gate, and
 `criterion` throughput benchmarks are all unimplemented (tracked
 previously as roadmap C10-1 and the remainder of category C3).
 
-### [OPEN ★★★, code written — cargo-unverified] DR-12: ClickFix variant vocabulary gap — FileFix / TerminalFix
+### [RESOLVED ★★★ — verified 2026-12-24] DR-12: ClickFix variant vocabulary gap — FileFix / TerminalFix
+**Resolution (2026-12-24, WO-1)**: the full overlay suite was compiled
+and run locally (1,855 tests, all passing; clippy `-D warnings` clean;
+`cargo fmt --check` clean after applying `cargo fmt` to two files).
+The DR-12 teeth check was performed: commenting out the `filefix`
+block and its `|| filefix` arm makes
+`clickfix_fires_on_filefix_terminalfix_phrases` go red; restoring it
+returns to green. The "cargo-unverified" caveats formerly attached to
+DR-2b/DR-2c/DR-2d and to this item are therefore lifted.
 **Evidence**: `has_clickfix_instruction` (`src/confusables.rs:1746`)
 covered Win+R / Ctrl+V shortcut framing, run-dialog phrases (`open run`,
 `paste the command`, `into the run box`), CAPTCHA framing,
@@ -597,9 +605,10 @@ same sweep. Prove teeth by reverting to the single strict parse.
   /DR-2d confirmed); `muten-overlay-helper-wayland.sh` (the `wlrctl`
   branch maps app-id→`process` and keeps the by-design conservative
   geometry hardcodes). So the **shell** half of this cycle's changes is
-  independently confirmed green on the shipped files; only the **Rust**
-  test files that assert the same behavior remain cargo-unverified
-  (pending CI / a local-cargo session).
+  independently confirmed green on the shipped files, and the **Rust**
+  test files that assert the same behavior were compiled and run green
+  in the 2026-12-24 WO-1 verification pass (see DR-12's resolution
+  note).
 - **What changed this cycle**: production readiness (D-1..D-9), the
   process-attribution gap (DR-1), the repeat-flood false-positive
   (DR-11), the `age_ms`/`very_new` dead-signal gap (DR-2a), the stop-flag

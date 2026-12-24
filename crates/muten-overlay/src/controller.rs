@@ -799,7 +799,10 @@ mod tests {
         match err {
             ControllerError::Enumerate(msg) => {
                 let marker = format!("[stderr truncated at {MAX_HELPER_OUTPUT_BYTES} bytes]");
-                assert!(msg.contains(&marker), "error must carry the marker: {msg:?}");
+                assert!(
+                    msg.contains(&marker),
+                    "error must carry the marker: {msg:?}"
+                );
                 assert!(
                     msg.len() <= MAX_HELPER_OUTPUT_BYTES + marker.len() + 8,
                     "error message must stay bounded, got {} bytes",
